@@ -592,7 +592,6 @@ return function(ctx)
 			anchorPos = anchorMob and anchorMob.HumanoidRootPart.Position
 		end
 		if not anchorMob then
-			-- Đợi quái hồi sinh: bay lượn quanh khu vực farm & né player
 			if #spots == 0 then
 				if not safeWaitPos then setStatus("NoSpot", label) return end
 				moveTo(root, safeWaitGoal(root, safeWaitPos))
@@ -1078,17 +1077,17 @@ return function(ctx)
 		if not (qFrame and qFrame:IsA("GuiObject") and shown(qFrame, pg)) then
 			return false, false
 		end
-		local title = qFrame:FindFirstChild("QuestTitle", true)
-		if title and not title:IsA("TextLabel") then
-			title = title:FindFirstChildWhichIsA("TextLabel", true)
-		end
-		if title and title.Text and title.Text ~= "" then
-			local low = string.lower(title.Text)
-			if counterDone(title.Text) or low:find("completed", 1, true) or low:find("hoàn thành", 1, true) then
-				return true, true
+		local done = false
+		for _, obj in ipairs(qFrame:GetDescendants()) do
+			if obj:IsA("TextLabel") and obj.Text and obj.Text ~= "" then
+				local low = string.lower(obj.Text)
+				if counterDone(obj.Text) or low:find("completed", 1, true) or low:find("hoàn thành", 1, true) then
+					done = true
+					break
+				end
 			end
 		end
-		return true, false
+		return true, done
 	end
 
 	local function getQuest()
@@ -1143,24 +1142,26 @@ return function(ctx)
 		local visible, done = readQuestGui()
 
 		if visible then
-			questEverSeen = true
-			questLockedKey = qKey
 			if done then
 				questCompletedAt = now
 				questLockedKey = nil
 				questEverSeen = false
 				questSentAt = 0
+				questSentKey = nil
+			else
+				questEverSeen = true
+				questLockedKey = qKey
 			end
-		elseif questLockedKey == qKey and questEverSeen then
-			-- Đã từng có quest này và GUI biến mất -> coi như hoàn thành/trả xong
+		elseif questEverSeen or (questSentKey == qKey and now - questSentAt >= 6) then
 			questCompletedAt = now
 			questLockedKey = nil
 			questEverSeen = false
 			questSentAt = 0
+			questSentKey = nil
 		end
 
 		local lockedActive = (questLockedKey == qKey) and not done
-		local justSent = (questSentKey == qKey and now - questSentAt < 25)
+		local justSent = (questSentKey == qKey and questSentAt > 0 and now - questSentAt < 6)
 		local cooldownAfterDone = (questCompletedAt > 0 and now - questCompletedAt < DONE_DEBOUNCE)
 		local active = lockedActive or justSent or cooldownAfterDone
 
@@ -1188,6 +1189,7 @@ return function(ctx)
 						clearForces(root)
 					else
 						questSentAt = 0
+						questSentKey = nil
 						questLockedKey = nil
 					end
 				end)
