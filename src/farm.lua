@@ -577,7 +577,6 @@ return function(ctx)
 			anchorPos = anchorMob and anchorMob.HumanoidRootPart.Position
 		end
 		if not anchorMob then
-			-- Hết quái: giữ vị trí chờ cao & né player thay vì bay loạn xạ đổi bãi
 			if #spots == 0 then
 				if not safeWaitPos then setStatus("NoSpot", label) return end
 				local there = hover(root, safeWaitGoal(root, safeWaitPos))
@@ -1055,15 +1054,21 @@ return function(ctx)
 		local pg = player:FindFirstChild("PlayerGui")
 		local main = pg and pg:FindFirstChild("Main")
 		local qFrame = main and main:FindFirstChild("Quest")
-		if qFrame and qFrame:IsA("GuiObject") and shown(qFrame, pg) then
-			local title = qFrame:FindFirstChild("QuestTitle", true)
-			if title and not title:IsA("TextLabel") then title = title:FindFirstChildWhichIsA("TextLabel", true) end
-			if title and counterDone(title.Text) then
+		if not (qFrame and qFrame:IsA("GuiObject") and shown(qFrame, pg)) then
+			return false
+		end
+		local title = qFrame:FindFirstChild("QuestTitle", true)
+		if title and not title:IsA("TextLabel") then
+			title = title:FindFirstChildWhichIsA("TextLabel", true)
+		end
+		if title and title.Text and title.Text ~= "" then
+			if counterDone(title.Text) then
+				hiddenSince = nil
 				return false
 			end
 			return true
 		end
-		return false
+		return true
 	end
 
 	local function getQuest()
@@ -1114,7 +1119,19 @@ return function(ctx)
 
 		local qKey = tostring(q.QuestName) .. ":" .. tostring(q.LevelQuest)
 		local mobFilter = function(m) return isTarget(m.Name, namesFor(q.MobName)) end
-		local active = hasActiveQuest() or (questSentKey == qKey and os.clock() - questSentAt < 6)
+		local guiActive = hasActiveQuest()
+
+		if guiActive then
+			hiddenSince = nil
+			questSentAt = os.clock()
+			questSentKey = qKey
+		else
+			hiddenSince = hiddenSince or os.clock()
+		end
+
+		local justSent = (questSentKey == qKey and os.clock() - questSentAt < 12)
+		local briefHide = (hiddenSince and os.clock() - hiddenSince < 2.0 and questSentKey == qKey)
+		local active = guiActive or justSent or briefHide
 
 		if not active then
 			leaveCombat()
@@ -1130,6 +1147,7 @@ return function(ctx)
 				lastStart = os.clock()
 				questSentAt = os.clock()
 				questSentKey = qKey
+				hiddenSince = nil
 				task.spawn(function()
 					local ok, res = V.invoke({ "StartQuest", q.QuestName, q.LevelQuest })
 					V.report("StartQuest", ok, res)
@@ -1145,7 +1163,7 @@ return function(ctx)
 			end
 		end
 
-		if anchorCFrame and q.CFrameQuest and (anchorCFrame.Position - q.CFrameQuest.Position).Magnitude < 30 then
+		if anchorCFrame and q.CFrameQuest and (anchorCFrame.Position - q.CFrameQuest.Position).Magnitude < 35 then
 			anchorCFrame = nil
 			clearForces(root)
 		end
@@ -1281,7 +1299,7 @@ return function(ctx)
 		modeToken += 1
 		local token = modeToken
 		activeMode = nil
-		questSentAt, questSentKey = 0, nil
+		questSentAt, questSentKey, hiddenSince = 0, nil, nil
 		if mode and V.stopTele then V.stopTele() end
 		cleanup()
 		activeMode = mode
