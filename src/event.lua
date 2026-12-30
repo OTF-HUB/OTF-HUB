@@ -105,6 +105,7 @@ return function(ctx)
 	end
 
 	local ISLAND_WORDS = { "north pole", "northpole", "christmas", "winter", "holiday" }
+	local NPC_IGNORE_WORDS = { "pillow", "bed", "chair", "table", "prop", "decor", "gift", "present", "claws", "tree", "sock", "stocking" }
 
 	local function findChristmasIsland()
 		local map = workspace:FindFirstChild("Map")
@@ -130,7 +131,11 @@ return function(ctx)
 			if depth > 4 then return end
 			for _, obj in ipairs(container:GetChildren()) do
 				local n = string.lower(obj.Name)
-				if string.find(n, "santa", 1, true) and not string.find(n, "claws", 1, true) then
+				local isNpcLike = obj:IsA("Model") and (obj:FindFirstChildOfClass("Humanoid") ~= nil or obj:FindFirstChild("Head") ~= nil)
+				if isNpcLike
+					and string.find(n, "santa", 1, true)
+					and not containsAny(n, NPC_IGNORE_WORDS)
+				then
 					local p = partOf(obj)
 					if p then
 						local d = (p.Position - originPos).Magnitude
@@ -199,10 +204,7 @@ return function(ctx)
 				count += 1
 			end
 		end
-		if count > 0 then
-			return sum / count
-		end
-		return nil
+		return count > 0 and (sum / count) or nil
 	end
 
 	local function moveTo(root, targetCFrame, token)
@@ -258,61 +260,48 @@ return function(ctx)
 		if cd and fireclickdetector then
 			pcall(function() fireclickdetector(cd); used = true end)
 		end
-		if targetPart and targetPart:IsA("BasePart") and firetouchinterest then
-			pcall(function()
-				firetouchinterest(root, targetPart, 0)
-				task.wait(0.05)
-				firetouchinterest(root, targetPart, 1)
-				used = true
-			end)
-		end
 		return used
 	end
 
 	local INSIDE_WORDS = { "circle", "ring", "deliver", "gift", "present", "npc", "snow", "water", "bucket", "drop" }
-	local EXIT_WORDS = { "fireplace", "hearth", "exit", "chimney" }
 
-	local function handleInsideHouse(root, chimneyPos, token)
-		local deadline = os.clock() + 8
+	local function handleInsideHouse(root, token)
+		local interactedAny = false
+		local deadline = os.clock() + 6.5
+
 		while state.running and token == state.token and os.clock() < deadline do
-			local bestTarget, bestDist = nil, 65
+			local bestTarget, bestDist = nil, 45
 			for _, obj in ipairs(workspace:GetDescendants()) do
-				if obj:IsA("BasePart") or obj:IsA("ProximityPrompt") then
+				if obj:IsA("ProximityPrompt") and obj.Enabled then
 					local p = partOf(obj)
 					if p then
 						local d = (p.Position - root.Position).Magnitude
-						if d < bestDist and containsAny(obj.Name, INSIDE_WORDS) then
+						if d < bestDist then
 							bestDist = d
-							bestTarget = { part = p, prompt = obj:IsA("ProximityPrompt") and obj or nil }
+							bestTarget = { part = p, prompt = obj }
 						end
+					end
+				elseif obj:IsA("BasePart") and containsAny(obj.Name, INSIDE_WORDS) then
+					local d = (obj.Position - root.Position).Magnitude
+					if d < bestDist then
+						bestDist = d
+						bestTarget = { part = obj, prompt = nil }
 					end
 				end
 			end
 
 			if bestTarget then
-				moveTo(root, bestTarget.part.CFrame * CFrame.new(0, 2.5, 0), token)
-				fireAnyInteract(root, bestTarget.part, bestTarget.prompt)
-				task.wait(0.6)
-				break
-			end
-			task.wait(0.4)
-		end
-
-		for _, obj in ipairs(workspace:GetDescendants()) do
-			if (obj:IsA("BasePart") or obj:IsA("Model")) and containsAny(obj.Name, EXIT_WORDS) then
-				local p = partOf(obj)
-				if p and (p.Position - root.Position).Magnitude <= 80 then
-					moveTo(root, p.CFrame * CFrame.new(0, 2, 0), token)
-					fireAnyInteract(root, p, nil)
-					task.wait(0.5)
-					break
+				moveTo(root, bestTarget.part.CFrame * CFrame.new(0, 2.2, 0), token)
+				if fireAnyInteract(root, bestTarget.part, bestTarget.prompt) then
+					interactedAny = true
 				end
+				task.wait(0.8)
+			else
+				task.wait(0.5)
 			end
 		end
 
-		if (root.Position - chimneyPos).Magnitude > 20 then
-			moveTo(root, CFrame.new(chimneyPos + Vector3.new(0, 8, 0)), token)
-		end
+		return interactedAny
 	end
 
 	local function stopAll()
@@ -346,8 +335,10 @@ return function(ctx)
 
 				local islandObj = findChristmasIsland()
 				local chimneys = findAvailableChimneys(islandObj, root.Position)
+				if #chimneys == 0 then
+					chimneys = findAvailableChimneys(workspace, root.Position)
+				end
 
-				-- Chỉ bay tới đảo nếu không thấy ống khói nào trong bán kính 700 studs
 				local hasNearbyChimney = (#chimneys > 0 and chimneys[1].dist <= 700)
 				if not hasNearbyChimney then
 					local center = computeIslandCenter(islandObj)
@@ -359,15 +350,10 @@ return function(ctx)
 					end
 				end
 
-				-- Nếu vẫn không tìm thấy ống khói nào ở cả workspace (fallback)
-				if #chimneys == 0 and islandObj then
-					chimneys = findAvailableChimneys(workspace, root.Position)
-				end
-
 				local now = os.clock()
-				if state.deliveryCount >= 8 or (state.lastSantaAt > 0 and (now - state.lastSantaAt) >= 180) then
+				if state.deliveryCount >= 8 or (state.lastSantaAt > 0 and (now - state.lastSantaAt) >= 240) then
 					local santa = findSantaNpc(root.Position)
-					if santa and santa.dist <= 650 then
+					if santa and santa.dist <= 350 then
 						setStatus("Gặp " .. santa.name .. " nhận nhiệm vụ...")
 						if moveTo(root, santa.part.CFrame * CFrame.new(0, 3, 4), token) then
 							fireAnyInteract(root, santa.part, nil)
@@ -396,12 +382,15 @@ return function(ctx)
 					local pos = target.part.Position
 					fireAnyInteract(root, target.part, target.prompt)
 					moveTo(root, CFrame.new(pos - Vector3.new(0, 6, 0)), token)
-					setStatus("Đang làm nhiệm vụ trong nhà...")
-					handleInsideHouse(root, pos, token)
+					setStatus("Đang xử lý trong nhà...")
+					local okInside = handleInsideHouse(root, token)
 
-					state.completedChimneys[target.id] = os.clock() + 1800
-					state.deliveryCount += 1
-					setStatus("Xong ống khói, đổi cái tiếp...")
+					-- Nếu không có tương tác nào trong nhà (vd nhà trống), chỉ nghỉ ngắn để thử lại
+					state.completedChimneys[target.id] = os.clock() + (okInside and 1800 or 35)
+					if okInside then
+						state.deliveryCount += 1
+					end
+					setStatus(okInside and "Xong ống khói, đổi cái tiếp..." or "Nhà trống/chưa có prompt, thử lại sau...")
 				end
 
 				task.wait(0.6)
