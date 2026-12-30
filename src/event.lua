@@ -63,6 +63,11 @@ return function(ctx)
 					part.CanCollide = false
 				end
 			end
+			local root = char:FindFirstChild("HumanoidRootPart")
+			if root and state.running then
+				root.AssemblyLinearVelocity = Vector3.zero
+				root.AssemblyAngularVelocity = Vector3.zero
+			end
 		end)
 	end
 
@@ -99,21 +104,19 @@ return function(ctx)
 		return nil
 	end
 
-	-- 1. Tìm đảo Giáng Sinh (North Pole / Christmas Island)
 	local ISLAND_WORDS = { "north pole", "northpole", "christmas", "winter", "holiday" }
+
 	local function findChristmasIsland()
 		local map = workspace:FindFirstChild("Map")
 		local roots = map and map:GetChildren() or workspace:GetChildren()
 		for _, obj in ipairs(roots) do
 			if (obj:IsA("Model") or obj:IsA("Folder")) and containsAny(obj.Name, ISLAND_WORDS) then
-				local p = partOf(obj)
-				if p then return obj, p end
+				return obj
 			end
 		end
-		return nil, nil
+		return nil
 	end
 
-	-- 2. Tìm NPC Santa Claus (ưu tiên NPC giao nhiệm vụ)
 	local function findSantaNpc(originPos)
 		local best = nil
 		local searchRoots = {}
@@ -146,12 +149,11 @@ return function(ctx)
 		return best
 	end
 
-	-- 3. Quét ống khói chưa làm trên đảo Giáng Sinh
-	local function findAvailableChimneys(islandObj, originPos)
+	local function findAvailableChimneys(rootContainer, originPos)
 		local list = {}
 		local seen = {}
 		local now = os.clock()
-		local root = islandObj or workspace
+		local root = rootContainer or workspace
 
 		local function scan(container, depth)
 			if depth > 6 then return end
@@ -187,6 +189,22 @@ return function(ctx)
 		return list
 	end
 
+	local function computeIslandCenter(islandObj)
+		if not islandObj then return nil end
+		local sum = Vector3.zero
+		local count = 0
+		for _, obj in ipairs(islandObj:GetDescendants()) do
+			if obj:IsA("BasePart") and string.find(string.lower(obj.Name), "chimney", 1, true) then
+				sum += obj.Position
+				count += 1
+			end
+		end
+		if count > 0 then
+			return sum / count
+		end
+		return nil
+	end
+
 	local function moveTo(root, targetCFrame, token)
 		if not root or not root.Parent then return false end
 		local dist = (root.Position - targetCFrame.Position).Magnitude
@@ -202,13 +220,13 @@ return function(ctx)
 			end
 		end
 
-		local duration = math.clamp(dist / 260, 0.08, 5)
+		local duration = math.clamp(dist / 260, 0.08, 4.5)
 		cancelTween()
 		local tw = TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Linear), { CFrame = targetCFrame })
 		state.activeTween = tw
 		tw:Play()
 
-		local deadline = os.clock() + duration + 0.4
+		local deadline = os.clock() + duration + 0.35
 		while state.running and token == state.token and os.clock() < deadline do
 			if not root.Parent then break end
 			if (root.Position - targetCFrame.Position).Magnitude <= 10 then
@@ -251,14 +269,13 @@ return function(ctx)
 		return used
 	end
 
-	-- 4. Sau khi rơi vào ống khói: xử lý nhiệm vụ trong nhà rồi tìm lò sưởi/cửa thoát
 	local INSIDE_WORDS = { "circle", "ring", "deliver", "gift", "present", "npc", "snow", "water", "bucket", "drop" }
 	local EXIT_WORDS = { "fireplace", "hearth", "exit", "chimney" }
 
 	local function handleInsideHouse(root, chimneyPos, token)
-		local deadline = os.clock() + 10
+		local deadline = os.clock() + 8
 		while state.running and token == state.token and os.clock() < deadline do
-			local bestTarget, bestDist = nil, 70
+			local bestTarget, bestDist = nil, 65
 			for _, obj in ipairs(workspace:GetDescendants()) do
 				if obj:IsA("BasePart") or obj:IsA("ProximityPrompt") then
 					local p = partOf(obj)
@@ -274,7 +291,6 @@ return function(ctx)
 
 			if bestTarget then
 				moveTo(root, bestTarget.part.CFrame * CFrame.new(0, 2.5, 0), token)
-				root.AssemblyLinearVelocity = Vector3.zero
 				fireAnyInteract(root, bestTarget.part, bestTarget.prompt)
 				task.wait(0.6)
 				break
@@ -282,11 +298,10 @@ return function(ctx)
 			task.wait(0.4)
 		end
 
-		-- Tìm lò sưởi / lối ra để quay về nóc
 		for _, obj in ipairs(workspace:GetDescendants()) do
 			if (obj:IsA("BasePart") or obj:IsA("Model")) and containsAny(obj.Name, EXIT_WORDS) then
 				local p = partOf(obj)
-				if p and (p.Position - root.Position).Magnitude <= 85 then
+				if p and (p.Position - root.Position).Magnitude <= 80 then
 					moveTo(root, p.CFrame * CFrame.new(0, 2, 0), token)
 					fireAnyInteract(root, p, nil)
 					task.wait(0.5)
@@ -295,7 +310,6 @@ return function(ctx)
 			end
 		end
 
-		-- Fallback: kéo lên lại trên miệng ống khói nếu chưa tự thoát
 		if (root.Position - chimneyPos).Magnitude > 20 then
 			moveTo(root, CFrame.new(chimneyPos + Vector3.new(0, 8, 0)), token)
 		end
@@ -319,7 +333,7 @@ return function(ctx)
 		state.running = true
 		local token = state.token
 		setNoclip(true)
-		setStatus("Đang tìm đảo Giáng Sinh...")
+		setStatus("Đang quét ống khói gần nhất...")
 
 		task.spawn(function()
 			while state.running and token == state.token and gui.Parent do
@@ -330,27 +344,32 @@ return function(ctx)
 					continue
 				end
 
-				local islandObj, islandPart = findChristmasIsland()
-				if not islandPart then
-					setStatus("Không thấy đảo North Pole/Giáng Sinh (kiểm tra la bàn/thuyền)")
-					task.wait(2.5)
-					continue
+				local islandObj = findChristmasIsland()
+				local chimneys = findAvailableChimneys(islandObj, root.Position)
+
+				-- Chỉ bay tới đảo nếu không thấy ống khói nào trong bán kính 700 studs
+				local hasNearbyChimney = (#chimneys > 0 and chimneys[1].dist <= 700)
+				if not hasNearbyChimney then
+					local center = computeIslandCenter(islandObj)
+					if center and (root.Position - center).Magnitude > 260 then
+						setStatus("Bay tới khu ống khói đảo Giáng Sinh...")
+						moveTo(root, CFrame.new(center + Vector3.new(0, 45, 0)), token)
+						task.wait(0.5)
+						continue
+					end
 				end
 
-				if (root.Position - islandPart.Position).Magnitude > 260 then
-					setStatus("Bay tới đảo Giáng Sinh...")
-					moveTo(root, islandPart.CFrame * CFrame.new(0, 45, 0), token)
-					continue
+				-- Nếu vẫn không tìm thấy ống khói nào ở cả workspace (fallback)
+				if #chimneys == 0 and islandObj then
+					chimneys = findAvailableChimneys(workspace, root.Position)
 				end
 
 				local now = os.clock()
-				-- Nhận/reset lượt giao với Santa Claus (mỗi 8 lượt hoặc 90s)
-				if state.deliveryCount >= 8 or (now - state.lastSantaAt) >= 90 then
+				if state.deliveryCount >= 8 or (state.lastSantaAt > 0 and (now - state.lastSantaAt) >= 180) then
 					local santa = findSantaNpc(root.Position)
-					if santa then
+					if santa and santa.dist <= 650 then
 						setStatus("Gặp " .. santa.name .. " nhận nhiệm vụ...")
 						if moveTo(root, santa.part.CFrame * CFrame.new(0, 3, 4), token) then
-							root.AssemblyLinearVelocity = Vector3.zero
 							fireAnyInteract(root, santa.part, nil)
 							pcall(function()
 								local comm = RS:FindFirstChild("Remotes") and RS.Remotes:FindFirstChild("CommF_")
@@ -365,28 +384,24 @@ return function(ctx)
 					end
 				end
 
-				local chimneys = findAvailableChimneys(islandObj, root.Position)
 				if #chimneys == 0 then
-					setStatus("Hết ống khói chưa làm, chờ reset...")
-					task.wait(2.5)
+					setStatus("Không thấy ống khói chưa làm, chờ...")
+					task.wait(2)
 					continue
 				end
 
 				local target = chimneys[1]
-				setStatus(string.format("Bay tới ống khói %s (%dm)", target.name, math.floor(target.dist)))
+				setStatus(string.format("Bay tới %s (%dm)", target.name, math.floor(target.dist)))
 				if moveTo(root, target.part.CFrame * CFrame.new(0, 8, 0), token) then
 					local pos = target.part.Position
-					root.AssemblyLinearVelocity = Vector3.zero
 					fireAnyInteract(root, target.part, target.prompt)
-					-- Rơi vào ống khói
 					moveTo(root, CFrame.new(pos - Vector3.new(0, 6, 0)), token)
 					setStatus("Đang làm nhiệm vụ trong nhà...")
 					handleInsideHouse(root, pos, token)
 
-					-- Đánh dấu đã làm để bỏ qua ở vòng sau
 					state.completedChimneys[target.id] = os.clock() + 1800
 					state.deliveryCount += 1
-					setStatus("Xong ống khói, chuyển cái tiếp theo...")
+					setStatus("Xong ống khói, đổi cái tiếp...")
 				end
 
 				task.wait(0.6)
