@@ -18,12 +18,12 @@ return function(ctx)
 
 	local SPEED, HEIGHT = 300, 16
 	local ARRIVE_DIST = 12
-	local ATTACK_DELAY = 0.035 -- tăng nếu server bỏ hit
-	local ATTACK_MAX_EXTRA = 4
+	local ATTACK_DELAY = 0.025 -- tăng nhẹ nếu server bỏ hit
+	local ATTACK_MAX_EXTRA = 6
 	local BRING_RADIUS = 150
 	local LOCK_DRIFT = 4
 	local DONE_DEBOUNCE = 0.6
-	local START_COOLDOWN = 1.6
+	local START_COOLDOWN = 1.4
 	local START_TIMEOUT = 8
 	local BLIND_TIMEOUT = 150
 	local SPOT_DWELL = 4
@@ -46,11 +46,8 @@ return function(ctx)
 		Poll = 4, V2 = "Alchemist", V3 = "Wenlocktoad",
 		V2Npc = { "Alchemist", "Nhà Giả Kim", "Alchemist NPC" },
 		V3Npc = { "arowe", "Arowe", "Wenlocktoad" },
-		-- CHƯA XÁC MINH trên build hiện tại: tham số và mã trả về của CommF_ cho quest tộc.
-		-- Đối chiếu với log [OTF][RaceQuestV2/V3] trong console.
 		Quest = { Query = "1", Accept = "2", Submit = "3", CanAccept = 0, Active = 1, Ready = 2, Done = -2 },
-		-- CHƯA XÁC MINH: tên object hoa trong workspace
-		FlowerAlias = { ["Blue Flower"] = "Flower1", ["Red Flower"] = "Flower2" },
+		FlowerAlias = { ["Blue Flower"] = "Flower1", ["Red Flower"] = "Flower2", ["Yellow Flower"] = "Flower3" },
 		Get = {
 			Ghoul = { { "Ectoplasm", "BuyCheck", 4 }, { "Ectoplasm", "Change", 4 } },
 			Cyborg = { { "CyborgTrainer", "Buy" } },
@@ -134,7 +131,7 @@ return function(ctx)
 	local changed, mobState = {}, {}
 	local lastDist, lastCheck, fallbackUntil, lastStep, progressGoal = nil, 0, 0, 0, nil
 	local currentQuest, activeKey, hiddenSince, pendingSince
-	local lastStart, acceptedAt, kills = 0, 0, 0
+	local lastStart, questSentAt, questSentKey, acceptedAt, kills = 0, 0, nil, 0, 0
 	local startOk, questActive, guiWorks = false, false, false
 	local questSrc, lastErr, stateName = "-", "-", "Idle"
 	local scanAt, scanText = 0, nil
@@ -173,6 +170,7 @@ return function(ctx)
 		npcCache = {},
 		flower = nil,
 		flowerAt = 0,
+		touchAt = 0,
 	}
 
 	local function setStatus(state, info)
@@ -364,8 +362,9 @@ return function(ctx)
 	local function onHeartbeat()
 		if not anchorCFrame then return end
 		pcall(function()
-			local _, _, root = getParts()
+			local _, hum, root = getParts()
 			if not root then return end
+			if hum and hum.Sit then hum.Sit = false end
 			if (root.Position - anchorCFrame.Position).Magnitude > 450 then anchorCFrame = nil clearForces(root) return end
 			lockVelocity(root)
 			if (root.Position - anchorCFrame.Position).Magnitude > LOCK_DRIFT or root.CFrame.LookVector:Dot(anchorCFrame.LookVector) < 0.85 or root.CFrame.UpVector.Y < 0.9 then
@@ -396,8 +395,7 @@ return function(ctx)
 				net["RE/RegisterHit"]:FireServer(part, others)
 				return
 			end
-			-- chạy riêng để hàm của game có yield cũng không treo vòng đánh
-			if V.hitBusyAt and os.clock() - V.hitBusyAt < 0.5 then return end
+			if V.hitBusyAt and os.clock() - V.hitBusyAt < 0.25 then return end
 			V.hitBusyAt = os.clock()
 			task.spawn(function()
 				local ok, err = pcall(send, part, others)
@@ -415,21 +413,35 @@ return function(ctx)
 		if now < (V.nextAttackAt or 0) then return end
 		local _, _, root = getParts()
 		if not root then return end
-		local target = alive(anchorMob) and anchorMob or findMob(function(m) return not isBossName(m.Name) end, root.Position, 75)
-		if not target or (target.HumanoidRootPart.Position - root.Position).Magnitude > 75 then return end
-		local tool, kind = equipWeapon(false)
+
+		local kindOverride = nil
+		if activeMode and activeMode:find("^Mastery") then
+			kindOverride = activeMode:gsub("^Mastery", "")
+		end
+
+		local target = alive(anchorMob) and anchorMob or findMob(function() return true end, root.Position, 120)
+		if not target or (target.HumanoidRootPart.Position - root.Position).Magnitude > 120 then return end
+
+		local tool, kind
+		if kindOverride then
+			tool = equipSpecificTool(findToolByKind(kindOverride))
+			kind = kindOverride
+		else
+			tool, kind = equipWeapon(false)
+		end
 		if not tool then return end
+
 		lastAttackAt = now
-		-- cộng dồn lịch để giữ đúng nhịp trung bình dù task.wait làm tròn theo frame
 		V.nextAttackAt = math.max((V.nextAttackAt or now) + ATTACK_DELAY, now)
 		V.click(tool)
 		if kind ~= "Melee" and kind ~= "Sword" then return end
+
 		local others = {}
 		if alive(extraMob) and extraMob ~= target then table.insert(others, { extraMob, extraMob.HumanoidRootPart }) end
 		local folder = workspace:FindFirstChild("Enemies")
 		if folder and #others < ATTACK_MAX_EXTRA then
 			for _, m in ipairs(folder:GetChildren()) do
-				if m ~= target and m ~= extraMob and alive(m) and (m.HumanoidRootPart.Position - root.Position).Magnitude <= 55 then
+				if m ~= target and m ~= extraMob and alive(m) and (m.HumanoidRootPart.Position - root.Position).Magnitude <= 85 then
 					table.insert(others, { m, m.HumanoidRootPart })
 					if #others >= ATTACK_MAX_EXTRA then break end
 				end
@@ -447,7 +459,6 @@ return function(ctx)
 		lastStep = now
 		lockVelocity(root)
 
-		-- Ngưỡng dừng mượt, chống giật/quét qua lại khi đã tới gần NPC/đích
 		if dist <= ARRIVE_DIST then
 			cancelTween()
 			lastDist, progressGoal, fallbackUntil = nil, nil, 0
@@ -473,7 +484,6 @@ return function(ctx)
 
 		if not activeTween or V.tweenRoot ~= root or activeTween.PlaybackState ~= Enum.PlaybackState.Playing or (tweenGoal.Position - goal.Position).Magnitude > 14 then
 			cancelTween()
-			-- không giới hạn trên: giới hạn cũ 5s làm quãng > 1500 stud bay nhanh hơn SPEED
 			local dur = math.max(dist / SPEED, 0.08)
 			activeTween = ui.tween(root, dur, { CFrame = goal }, Enum.EasingStyle.Linear)
 			tweenGoal, V.tweenRoot = goal, root
@@ -481,6 +491,7 @@ return function(ctx)
 		return false
 	end
 	local function hover(root, goal)
+		lockVelocity(root)
 		if anchorCFrame and (anchorCFrame.Position - goal.Position).Magnitude <= ARRIVE_DIST and (root.Position - goal.Position).Magnitude <= 40 then
 			cancelTween()
 			anchorCFrame = goal
@@ -616,7 +627,6 @@ return function(ctx)
 		for _, name in ipairs({ "Human", "Rabbit", "Shark", "Angel", "Ghoul", "Cyborg", "Draco" }) do
 			if string.find(low, string.lower(name), 1, true) then return name end
 		end
-		-- RACE.Manual dùng tên Mink/Fishman/Skypiea: giữ nguyên giá trị gốc nếu không khớp danh sách trên
 		for name in pairs(RACE.Manual) do
 			if string.find(low, string.lower(name), 1, true) then return name end
 		end
@@ -638,7 +648,7 @@ return function(ctx)
 			local rObj = data:FindFirstChild("Race")
 			if rObj then
 				if not race then race = normalizeRace(rObj.Value) end
-				if rObj:FindFirstChild("Evolved") then ver = math.max(ver, 2) end -- CHƯA XÁC MINH
+				if rObj:FindFirstChild("Evolved") then ver = math.max(ver, 2) end
 			end
 			local vObj = data:FindFirstChild("RaceVersion") or data:FindFirstChild("RaceTier")
 			if vObj and type(vObj.Value) == "number" then ver = math.max(ver, math.clamp(math.floor(vObj.Value), 1, 4)) end
@@ -695,7 +705,6 @@ return function(ctx)
 			end
 		end
 		if not best then
-			-- Dò mở rộng trong workspace nếu NPC không nằm trong thư mục NPCs
 			for _, desc in ipairs(workspace:GetDescendants()) do
 				if (desc:IsA("Model") or desc:IsA("BasePart")) and matchName(desc.Name) and not inPlayerCharacter(desc) then
 					consider(desc)
@@ -708,23 +717,49 @@ return function(ctx)
 	local function missingFlowers()
 		local missing = {}
 		for _, name in ipairs(RACE.Flowers) do
-			if not V.has(name) then table.insert(missing, name) end
+			local alias = RACE.FlowerAlias[name]
+			if not V.has(name) and (not alias or not V.has(alias)) then
+				table.insert(missing, name)
+			end
 		end
 		return missing
 	end
+	local function touchFlower(root, flower)
+		if os.clock() - raceUpgrade.touchAt < 0.4 then return end
+		raceUpgrade.touchAt = os.clock()
+		local targetPart = flower:IsA("BasePart") and flower or flower:FindFirstChildWhichIsA("BasePart", true)
+		if targetPart and type(firetouchinterest) == "function" then
+			pcall(function()
+				firetouchinterest(root, targetPart, 0)
+				task.wait(0.03)
+				firetouchinterest(root, targetPart, 1)
+			end)
+		end
+		local prompt = flower:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if prompt and prompt.Enabled and type(fireproximityprompt) == "function" then
+			pcall(function() fireproximityprompt(prompt) end)
+		end
+	end
 	local function findSpawnedFlower(root, wanted)
 		local cached = raceUpgrade.flower
-		if os.clock() - raceUpgrade.flowerAt < 1 then
+		if os.clock() - raceUpgrade.flowerAt < 0.7 then
 			if cached and cached.Parent and not inPlayerCharacter(cached) then return cached end
 			return nil
 		end
 		local best, bestDist = nil, math.huge
 		for _, obj in ipairs(workspace:GetDescendants()) do
 			if (obj:IsA("BasePart") and obj.Transparency < 1) or obj:IsA("Model") then
-				for _, fname in ipairs(wanted) do
-					if (string.find(string.lower(obj.Name), string.lower(fname), 1, true) or obj.Name == RACE.FlowerAlias[fname]) and not inPlayerCharacter(obj) then
-						local d = (obj:GetPivot().Position - root.Position).Magnitude
-						if d < bestDist then best, bestDist = obj, d end
+				if not inPlayerCharacter(obj) then
+					local lowName = string.lower(obj.Name)
+					for _, fname in ipairs(wanted) do
+						local alias = RACE.FlowerAlias[fname]
+						if string.find(lowName, string.lower(fname), 1, true) or (alias and obj.Name == alias) then
+							local ok, piv = pcall(function() return obj:GetPivot().Position end)
+							if ok and piv then
+								local d = (piv - root.Position).Magnitude
+								if d < bestDist then best, bestDist = obj, d end
+							end
+						end
 					end
 				end
 			end
@@ -766,12 +801,10 @@ return function(ctx)
 		local npc = raceUpgrade.npc
 		return npc ~= nil and npc.Parent ~= nil and (root.Position - npc:GetPivot().Position).Magnitude <= 14
 	end
-	-- trả về: true = đã tương tác, nil = đang bay / đang chờ, false = lỗi thật
 	local function interactRaceNpc(names, root, tier)
 		local npc = findRaceNpcObject(names, root.Position)
 		if not npc then return false, "không thấy NPC" end
 		raceUpgrade.npc = npc
-		-- Bay đúng phía trên NPC để ổn định và tránh lệch góc
 		local target = npc:GetPivot() * CFrame.new(0, 3.5, 0)
 		if not hover(root, target) then
 			raceUpgrade.stateEnteredAt = os.clock()
@@ -809,9 +842,7 @@ return function(ctx)
 			if ok and res then return true end
 		end
 
-		-- Đã ở sát NPC thì không ép nhảy RECOVERY
 		if nearRaceNpc(root) then return true end
-
 		return false, "không tương tác được NPC"
 	end
 	local function transitionRace(nextState)
@@ -895,14 +926,20 @@ return function(ctx)
 					local flower = findSpawnedFlower(root, missing)
 					if flower then
 						leaveCombat()
+						local piv = flower:GetPivot()
 						setStatus("Race", "V2: nhặt " .. flower.Name)
-						hover(root, flower:GetPivot())
+						if hover(root, piv * CFrame.new(0, 1.5, 0)) then
+							touchFlower(root, flower)
+						end
+						return
 					elseif table.find(missing, "Yellow Flower") then
 						engage(root, function(m) return isTarget(m.Name, RACE.FlowerMob) end, findSpots(RACE.FlowerMob), "Yellow Flower")
+						return
 					else
+						hover(root, root.CFrame)
 						setStatus("Race", "V2: chờ hoa xuất hiện: " .. table.concat(missing, ", "))
+						return
 					end
-					return
 				end
 				leaveCombat()
 			end
@@ -1012,7 +1049,6 @@ return function(ctx)
 							local taskMap = info.Task or info.task
 							if type(req) == "number" and req <= level and req > bestLevel and type(taskMap) == "table" then
 								local mobName, need = next(taskMap)
-								-- quest chỉ cần 1 mục tiêu là quest boss, engage() không đánh được
 								if mobName and need ~= 1 then
 									bestLevel = req
 									local npcPos = V.findNpc(Vector3.zero, tostring(qName))
@@ -1041,13 +1077,13 @@ return function(ctx)
 		if not q then setStatus("Idle", "chờ quest") return end
 		currentQuest = q
 
+		local qKey = tostring(q.QuestName) .. ":" .. tostring(q.LevelQuest)
 		local mobFilter = function(m) return isTarget(m.Name, namesFor(q.MobName)) end
-		local active = hasActiveQuest()
+		local active = hasActiveQuest() or (questSentKey == qKey and os.clock() - questSentAt < 6)
 
 		if not active then
 			leaveCombat()
 			if q.CFrameQuest and q.CFrameQuest.Position.Magnitude > 5 then
-				-- luôn giữ hover, nếu buông khi đã gần thì nhân vật noclip rơi rồi bay lại (giật)
 				if not hover(root, q.CFrameQuest * CFrame.new(0, 3.5, 0)) then
 					setStatus("NPC", q.QuestName)
 					return
@@ -1057,13 +1093,27 @@ return function(ctx)
 			end
 			if os.clock() - lastStart > START_COOLDOWN then
 				lastStart = os.clock()
+				questSentAt = os.clock()
+				questSentKey = qKey
 				task.spawn(function()
 					local ok, res = V.invoke({ "StartQuest", q.QuestName, q.LevelQuest })
 					V.report("StartQuest", ok, res)
+					if ok and res ~= false then
+						anchorCFrame = nil
+						clearForces(root)
+					else
+						questSentAt = 0
+					end
 				end)
 				setStatus("NPC", "nhận " .. q.QuestName)
+				return
 			end
-			return
+		end
+
+		-- Đã có quest thì bỏ neo NPC ngay để bay thẳng tới bãi quái
+		if anchorCFrame and q.CFrameQuest and (anchorCFrame.Position - q.CFrameQuest.Position).Magnitude < 30 then
+			anchorCFrame = nil
+			clearForces(root)
 		end
 
 		local spots = findSpots(namesFor(q.MobName))
@@ -1157,13 +1207,23 @@ return function(ctx)
 			engage(root, function(m) return isTarget(m.Name, cfg.Mobs) end, cfg.Spot and { cfg.Spot } or findSpots(cfg.Mobs), V.selectedMaterial)
 		elseif activeMode == "ObsFarm" then
 			local m = findMob(function(x) return not isBossName(x.Name) end, root.Position, math.huge)
-			if m then hover(root, CFrame.new(m.HumanoidRootPart.Position + Vector3.new(0, HEIGHT + 8, 0))) setStatus("ObsFarm", cleanName(m.Name)) end
+			if m then
+				anchorMob = m
+				anchorPos = m.HumanoidRootPart.Position
+				hover(root, CFrame.new(anchorPos + Vector3.new(0, HEIGHT + 8, 0)))
+				setStatus("ObsFarm", cleanName(m.Name))
+			end
 		elseif activeMode and activeMode:find("^Mastery") then
 			local kind = activeMode:gsub("^Mastery", "")
 			local tool = findToolByKind(kind)
 			local m = findMob(function(x) return not isBossName(x.Name) end, root.Position, math.huge)
-			if tool and m and hover(root, CFrame.new(m.HumanoidRootPart.Position + Vector3.new(0, HEIGHT, 0))) then
-				equipSpecificTool(tool) V.click(tool)
+			if tool and m then
+				anchorMob = m
+				anchorPos = m.HumanoidRootPart.Position
+				if hover(root, CFrame.new(anchorPos + Vector3.new(0, HEIGHT, 0))) then
+					equipSpecificTool(tool)
+					V.click(tool)
+				end
 			end
 		end
 	end
@@ -1173,6 +1233,7 @@ return function(ctx)
 		modeToken += 1
 		local token = modeToken
 		activeMode = nil
+		questSentAt, questSentKey = 0, nil
 		if mode and V.stopTele then V.stopTele() end
 		cleanup()
 		activeMode = mode
@@ -1186,7 +1247,7 @@ return function(ctx)
 			raceUpgrade.lastQuestCallAt = 0
 			raceUpgrade.verifyStartedAt = 0
 			raceUpgrade.serverVersion = 1
-			raceUpgrade.npc, raceUpgrade.flower, raceUpgrade.flowerAt = nil, nil, 0
+			raceUpgrade.npc, raceUpgrade.flower, raceUpgrade.flowerAt, raceUpgrade.touchAt = nil, nil, 0, 0
 			table.clear(raceUpgrade.npcCache)
 			transitionRace(RACE_STATES.CHECK_RACE)
 		elseif mode == "GetRace" then
