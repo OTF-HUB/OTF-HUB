@@ -11,15 +11,14 @@ return function(ctx)
 
 	local page = ctx.pages["Event"] or ui.createTab("🎉", "Event")
 
-	local KEYWORDS = { "chimney", "santa", "elf", "christmas", "holiday", "gift", "present" }
-
-	local stateStore = {
+	local state = {
 		running = false,
 		token = 0,
 		activeTween = nil,
 		noclipConn = nil,
-		activeNpcId = nil,
-		records = {}, -- [npcId] = { status, lastAttempt, cooldownUntil, attempts, completedCount, lastError }
+		completedChimneys = {}, -- [id] = expireAt
+		lastSantaAt = 0,
+		deliveryCount = 0,
 	}
 
 	local statusLabel = ui.make("TextLabel", {
@@ -43,36 +42,20 @@ return function(ctx)
 		print("[OTF][Chimney] " .. text)
 	end
 
-	local function getRecord(npcId)
-		local rec = stateStore.records[npcId]
-		if not rec then
-			rec = {
-				status = "idle", -- idle | ready | in_progress | completed | backoff | error
-				lastAttempt = 0,
-				cooldownUntil = 0,
-				attempts = 0,
-				completedCount = 0,
-				lastError = nil,
-			}
-			stateStore.records[npcId] = rec
-		end
-		return rec
-	end
-
 	local function cancelTween()
-		if stateStore.activeTween then
-			pcall(function() stateStore.activeTween:Cancel() end)
-			stateStore.activeTween = nil
+		if state.activeTween then
+			pcall(function() state.activeTween:Cancel() end)
+			state.activeTween = nil
 		end
 	end
 
 	local function setNoclip(enable)
-		if stateStore.noclipConn then
-			stateStore.noclipConn:Disconnect()
-			stateStore.noclipConn = nil
+		if state.noclipConn then
+			state.noclipConn:Disconnect()
+			state.noclipConn = nil
 		end
 		if not enable then return end
-		stateStore.noclipConn = RunService.Stepped:Connect(function()
+		state.noclipConn = RunService.Stepped:Connect(function()
 			local char = player.Character
 			if not char then return end
 			for _, part in ipairs(char:GetDescendants()) do
@@ -92,90 +75,116 @@ return function(ctx)
 		return hum, root
 	end
 
-	local function matchesChimneyKeyword(text)
-		local lower = string.lower(tostring(text or ""))
-		for _, kw in ipairs(KEYWORDS) do
-			if string.find(lower, kw, 1, true) ~= nil then
+	local function containsAny(str, words)
+		local s = string.lower(tostring(str or ""))
+		for _, w in ipairs(words) do
+			if string.find(s, w, 1, true) ~= nil then
 				return true
 			end
 		end
 		return false
 	end
 
-	local function resolvePart(obj)
+	local function partOf(obj)
+		if not obj then return nil end
 		if obj:IsA("BasePart") then return obj end
 		if obj:IsA("Model") then
-			return obj.PrimaryPart
-				or obj:FindFirstChild("HumanoidRootPart")
-				or obj:FindFirstChildWhichIsA("BasePart", true)
+			return obj.PrimaryPart or obj:FindFirstChild("HumanoidRootPart") or obj:FindFirstChildWhichIsA("BasePart", true)
 		end
-		local parent = obj.Parent
-		if parent then
-			if parent:IsA("BasePart") then return parent end
-			if parent:IsA("Model") then
-				return parent.PrimaryPart
-					or parent:FindFirstChild("HumanoidRootPart")
-					or parent:FindFirstChildWhichIsA("BasePart", true)
-			end
+		local p = obj.Parent
+		if p and p:IsA("BasePart") then return p end
+		if p and p:IsA("Model") then
+			return p.PrimaryPart or p:FindFirstChild("HumanoidRootPart") or p:FindFirstChildWhichIsA("BasePart", true)
 		end
 		return nil
 	end
 
-	local function discoverChimneyNpcs(originPos)
-		local results = {}
-		local seenIds = {}
+	-- 1. Tìm đảo Giáng Sinh (North Pole / Christmas Island)
+	local ISLAND_WORDS = { "north pole", "northpole", "christmas", "winter", "holiday" }
+	local function findChristmasIsland()
+		local map = workspace:FindFirstChild("Map")
+		local roots = map and map:GetChildren() or workspace:GetChildren()
+		for _, obj in ipairs(roots) do
+			if (obj:IsA("Model") or obj:IsA("Folder")) and containsAny(obj.Name, ISLAND_WORDS) then
+				local p = partOf(obj)
+				if p then return obj, p end
+			end
+		end
+		return nil, nil
+	end
 
-		local roots = {}
-		local npcsFolder = workspace:FindFirstChild("NPCs")
-		if npcsFolder then table.insert(roots, npcsFolder) end
-		local mapFolder = workspace:FindFirstChild("Map")
-		if mapFolder then table.insert(roots, mapFolder) end
-		if #roots == 0 then table.insert(roots, workspace) end
+	-- 2. Tìm NPC Santa Claus (ưu tiên NPC giao nhiệm vụ)
+	local function findSantaNpc(originPos)
+		local best = nil
+		local searchRoots = {}
+		for _, name in ipairs({ "NPCs", "Map" }) do
+			local f = workspace:FindFirstChild(name)
+			if f then table.insert(searchRoots, f) end
+		end
+		if #searchRoots == 0 then table.insert(searchRoots, workspace) end
 
 		local function scan(container, depth)
-			if depth > 5 then return end
+			if depth > 4 then return end
 			for _, obj in ipairs(container:GetChildren()) do
-				local prompt = obj:IsA("ProximityPrompt") and obj or obj:FindFirstChildWhichIsA("ProximityPrompt", true)
-				local click = obj:IsA("ClickDetector") and obj or obj:FindFirstChildWhichIsA("ClickDetector", true)
-				local isHumanoidNpc = obj:IsA("Model") and obj:FindFirstChildOfClass("Humanoid") ~= nil
-
-				local label = obj.Name
-				if prompt then
-					label = label .. " " .. tostring(prompt.ObjectText) .. " " .. tostring(prompt.ActionText)
-				end
-
-				if (isHumanoidNpc or prompt or click) and matchesChimneyKeyword(label) then
-					local part = resolvePart(obj)
-					if part then
-						local okId, debugId = pcall(function() return obj:GetDebugId() end)
-						local npcId = (okId and tostring(debugId) or obj:GetFullName())
-						if not seenIds[npcId] then
-							seenIds[npcId] = true
-							table.insert(results, {
-								npcId = npcId,
-								name = obj.Name,
-								instance = obj,
-								part = part,
-								prompt = prompt,
-								click = click,
-								dist = originPos and (part.Position - originPos).Magnitude or 0,
-							})
+				local n = string.lower(obj.Name)
+				if string.find(n, "santa", 1, true) and not string.find(n, "claws", 1, true) then
+					local p = partOf(obj)
+					if p then
+						local d = (p.Position - originPos).Magnitude
+						if not best or d < best.dist then
+							best = { name = obj.Name, part = p, dist = d, obj = obj }
 						end
 					end
 				end
-
-				if depth < 5 and (obj:IsA("Folder") or obj:IsA("Model") or obj:IsA("Configuration")) then
+				if depth < 4 and (obj:IsA("Folder") or obj:IsA("Model")) then
 					scan(obj, depth + 1)
 				end
 			end
 		end
 
-		for _, r in ipairs(roots) do
-			scan(r, 1)
+		for _, r in ipairs(searchRoots) do scan(r, 1) end
+		return best
+	end
+
+	-- 3. Quét ống khói chưa làm trên đảo Giáng Sinh
+	local function findAvailableChimneys(islandObj, originPos)
+		local list = {}
+		local seen = {}
+		local now = os.clock()
+		local root = islandObj or workspace
+
+		local function scan(container, depth)
+			if depth > 6 then return end
+			for _, obj in ipairs(container:GetChildren()) do
+				local prompt = obj:IsA("ProximityPrompt") and obj or obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+				local label = obj.Name .. (prompt and (" " .. prompt.ObjectText .. " " .. prompt.ActionText) or "")
+				if string.find(string.lower(label), "chimney", 1, true) then
+					local p = partOf(obj)
+					if p then
+						local okId, id = pcall(function() return p:GetDebugId() end)
+						local key = okId and tostring(id) or p:GetFullName()
+						local exp = state.completedChimneys[key]
+						if not seen[key] and (not exp or now >= exp) then
+							seen[key] = true
+							table.insert(list, {
+								id = key,
+								name = obj.Name,
+								part = p,
+								prompt = prompt,
+								dist = (p.Position - originPos).Magnitude,
+							})
+						end
+					end
+				end
+				if depth < 6 and (obj:IsA("Folder") or obj:IsA("Model") or obj:IsA("Configuration")) then
+					scan(obj, depth + 1)
+				end
+			end
 		end
 
-		table.sort(results, function(a, b) return a.dist < b.dist end)
-		return results
+		scan(root, 1)
+		table.sort(list, function(a, b) return a.dist < b.dist end)
+		return list
 	end
 
 	local function moveTo(root, targetCFrame, token)
@@ -193,18 +202,14 @@ return function(ctx)
 			end
 		end
 
-		local duration = math.clamp(dist / 260, 0.08, 4.5)
+		local duration = math.clamp(dist / 260, 0.08, 5)
 		cancelTween()
-		local tween = TweenService:Create(
-			root,
-			TweenInfo.new(duration, Enum.EasingStyle.Linear),
-			{ CFrame = targetCFrame }
-		)
-		stateStore.activeTween = tween
-		tween:Play()
+		local tw = TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Linear), { CFrame = targetCFrame })
+		state.activeTween = tw
+		tw:Play()
 
-		local deadline = os.clock() + duration + 0.35
-		while stateStore.running and token == stateStore.token and os.clock() < deadline do
+		local deadline = os.clock() + duration + 0.4
+		while state.running and token == state.token and os.clock() < deadline do
 			if not root.Parent then break end
 			if (root.Position - targetCFrame.Position).Magnitude <= 10 then
 				cancelTween()
@@ -216,117 +221,89 @@ return function(ctx)
 		return root.Parent ~= nil and (root.Position - targetCFrame.Position).Magnitude <= 16
 	end
 
-	local function triggerInteraction(root, npc)
+	local function fireAnyInteract(root, targetPart, prompt)
 		local used = false
-
-		local prompt = npc.prompt or (npc.part and npc.part:FindFirstChildWhichIsA("ProximityPrompt", true))
-		if prompt and prompt.Enabled then
-			local ok = pcall(function()
+		local pr = prompt or (targetPart and targetPart:FindFirstChildWhichIsA("ProximityPrompt", true))
+		if pr and pr.Enabled then
+			pcall(function()
 				if fireproximityprompt then
-					fireproximityprompt(prompt)
+					fireproximityprompt(pr)
 				else
-					prompt:InputHoldBegin()
-					task.wait(math.clamp(prompt.HoldDuration or 0.1, 0.05, 1.2))
-					prompt:InputHoldEnd()
+					pr:InputHoldBegin()
+					task.wait(math.clamp(pr.HoldDuration or 0.1, 0.05, 1.0))
+					pr:InputHoldEnd()
 				end
+				used = true
 			end)
-			if ok then used = true end
 		end
-
-		local click = npc.click or (npc.part and npc.part:FindFirstChildWhichIsA("ClickDetector", true))
-		if click and fireclickdetector then
-			local ok = pcall(function() fireclickdetector(click) end)
-			if ok then used = true end
+		local cd = targetPart and targetPart:FindFirstChildWhichIsA("ClickDetector", true)
+		if cd and fireclickdetector then
+			pcall(function() fireclickdetector(cd); used = true end)
 		end
-
-		if npc.part and npc.part:IsA("BasePart") and firetouchinterest then
-			local ok = pcall(function()
-				firetouchinterest(root, npc.part, 0)
+		if targetPart and targetPart:IsA("BasePart") and firetouchinterest then
+			pcall(function()
+				firetouchinterest(root, targetPart, 0)
 				task.wait(0.05)
-				firetouchinterest(root, npc.part, 1)
+				firetouchinterest(root, targetPart, 1)
+				used = true
 			end)
-			if ok then used = true end
 		end
-
-		if not used then
-			local remotes = RS:FindFirstChild("Remotes")
-			local comm = remotes and remotes:FindFirstChild("CommF_")
-			if comm and comm:IsA("RemoteFunction") then
-				local ok = pcall(function()
-					comm:InvokeServer("ChristmasChimney", npc.name)
-				end)
-				if ok then used = true end
-			end
-		end
-
 		return used
 	end
 
-	-- Bộ xử lý riêng theo từng npcId (mỗi thực thể nhận diện được có handler độc lập)
-	local handlers = {}
+	-- 4. Sau khi rơi vào ống khói: xử lý nhiệm vụ trong nhà rồi tìm lò sưởi/cửa thoát
+	local INSIDE_WORDS = { "circle", "ring", "deliver", "gift", "present", "npc", "snow", "water", "bucket", "drop" }
+	local EXIT_WORDS = { "fireplace", "hearth", "exit", "chimney" }
 
-	local function getOrCreateNpcHandler(npcId)
-		if handlers[npcId] then
-			return handlers[npcId]
+	local function handleInsideHouse(root, chimneyPos, token)
+		local deadline = os.clock() + 10
+		while state.running and token == state.token and os.clock() < deadline do
+			local bestTarget, bestDist = nil, 70
+			for _, obj in ipairs(workspace:GetDescendants()) do
+				if obj:IsA("BasePart") or obj:IsA("ProximityPrompt") then
+					local p = partOf(obj)
+					if p then
+						local d = (p.Position - root.Position).Magnitude
+						if d < bestDist and containsAny(obj.Name, INSIDE_WORDS) then
+							bestDist = d
+							bestTarget = { part = p, prompt = obj:IsA("ProximityPrompt") and obj or nil }
+						end
+					end
+				end
+			end
+
+			if bestTarget then
+				moveTo(root, bestTarget.part.CFrame * CFrame.new(0, 2.5, 0), token)
+				root.AssemblyLinearVelocity = Vector3.zero
+				fireAnyInteract(root, bestTarget.part, bestTarget.prompt)
+				task.wait(0.6)
+				break
+			end
+			task.wait(0.4)
 		end
 
-		local handler = {
-			canAccept = function(npc, rec, now)
-				if not npc.part or not npc.part.Parent then
-					return false, "Thiếu BasePart hợp lệ"
+		-- Tìm lò sưởi / lối ra để quay về nóc
+		for _, obj in ipairs(workspace:GetDescendants()) do
+			if (obj:IsA("BasePart") or obj:IsA("Model")) and containsAny(obj.Name, EXIT_WORDS) then
+				local p = partOf(obj)
+				if p and (p.Position - root.Position).Magnitude <= 85 then
+					moveTo(root, p.CFrame * CFrame.new(0, 2, 0), token)
+					fireAnyInteract(root, p, nil)
+					task.wait(0.5)
+					break
 				end
-				if now < rec.cooldownUntil then
-					return false, "Đang hồi"
-				end
-				return true, nil
-			end,
+			end
+		end
 
-			execute = function(root, npc, token)
-				local reached = moveTo(root, npc.part.CFrame * CFrame.new(0, 3.5, 3), token)
-				if not reached then
-					return false, "Không tới được vị trí NPC"
-				end
-				if not stateStore.running or token ~= stateStore.token then
-					return false, "Đã hủy lượt"
-				end
-				root.AssemblyLinearVelocity = Vector3.zero
-				root.AssemblyAngularVelocity = Vector3.zero
-
-				local ok = triggerInteraction(root, npc)
-				if not ok then
-					return false, "Không có cơ chế tương tác khả dụng"
-				end
-				return true, nil
-			end,
-
-			confirmCompleted = function(npc, rec)
-				local prompt = npc.prompt
-				if prompt and prompt.Parent and prompt.Enabled then
-					-- Không có tín hiệu hoàn tất riêng từ game nên ghi nhận 1 chu kỳ tương tác và đặt cooldown
-					rec.cooldownUntil = os.clock() + 12
-					return true
-				end
-				rec.cooldownUntil = os.clock() + 15
-				return true
-			end,
-
-			onError = function(rec, errMsg)
-				rec.attempts += 1
-				rec.status = "error"
-				rec.lastError = tostring(errMsg)
-				local backoff = math.min(60, 8 * rec.attempts)
-				rec.cooldownUntil = os.clock() + backoff
-			end,
-		}
-
-		handlers[npcId] = handler
-		return handler
+		-- Fallback: kéo lên lại trên miệng ống khói nếu chưa tự thoát
+		if (root.Position - chimneyPos).Magnitude > 20 then
+			moveTo(root, CFrame.new(chimneyPos + Vector3.new(0, 8, 0)), token)
+		end
 	end
 
 	local function stopAll()
-		stateStore.running = false
-		stateStore.token += 1
-		stateStore.activeNpcId = nil
+		state.running = false
+		state.token += 1
 		cancelTween()
 		setNoclip(false)
 	end
@@ -339,67 +316,79 @@ return function(ctx)
 			return
 		end
 
-		stateStore.running = true
-		local token = stateStore.token
+		state.running = true
+		local token = state.token
 		setNoclip(true)
-		setStatus("Đang quét NPC ống khói...")
+		setStatus("Đang tìm đảo Giáng Sinh...")
 
 		task.spawn(function()
-			while stateStore.running and token == stateStore.token and gui.Parent do
+			while state.running and token == state.token and gui.Parent do
 				local hum, root = getRoot()
 				if not hum or not root then
-					setStatus("Chờ nhân vật hồi sinh...")
+					setStatus("Chờ hồi sinh...")
 					task.wait(1)
 					continue
 				end
 
-				local now = os.clock()
-				local npcs = discoverChimneyNpcs(root.Position)
-				local selectedNpc, selectedHandler, selectedRec = nil, nil, nil
+				local islandObj, islandPart = findChristmasIsland()
+				if not islandPart then
+					setStatus("Không thấy đảo North Pole/Giáng Sinh (kiểm tra la bàn/thuyền)")
+					task.wait(2.5)
+					continue
+				end
 
-				for _, npc in ipairs(npcs) do
-					if stateStore.activeNpcId == nil or stateStore.activeNpcId == npc.npcId then
-						local rec = getRecord(npc.npcId)
-						local handler = getOrCreateNpcHandler(npc.npcId)
-						local okCond = handler.canAccept(npc, rec, now)
-						if okCond then
-							selectedNpc = npc
-							selectedHandler = handler
-							selectedRec = rec
-							break
+				if (root.Position - islandPart.Position).Magnitude > 260 then
+					setStatus("Bay tới đảo Giáng Sinh...")
+					moveTo(root, islandPart.CFrame * CFrame.new(0, 45, 0), token)
+					continue
+				end
+
+				local now = os.clock()
+				-- Nhận/reset lượt giao với Santa Claus (mỗi 8 lượt hoặc 90s)
+				if state.deliveryCount >= 8 or (now - state.lastSantaAt) >= 90 then
+					local santa = findSantaNpc(root.Position)
+					if santa then
+						setStatus("Gặp " .. santa.name .. " nhận nhiệm vụ...")
+						if moveTo(root, santa.part.CFrame * CFrame.new(0, 3, 4), token) then
+							root.AssemblyLinearVelocity = Vector3.zero
+							fireAnyInteract(root, santa.part, nil)
+							pcall(function()
+								local comm = RS:FindFirstChild("Remotes") and RS.Remotes:FindFirstChild("CommF_")
+								if comm and comm:IsA("RemoteFunction") then
+									comm:InvokeServer("ChristmasEvent", "SantaQuest")
+								end
+							end)
+							state.lastSantaAt = os.clock()
+							state.deliveryCount = 0
+							task.wait(0.8)
 						end
 					end
 				end
 
-				if not selectedNpc then
-					setStatus(#npcs == 0 and "Không thấy NPC ống khói" or "Tất cả NPC đang chờ/hồi")
-					task.wait(1.5)
+				local chimneys = findAvailableChimneys(islandObj, root.Position)
+				if #chimneys == 0 then
+					setStatus("Hết ống khói chưa làm, chờ reset...")
+					task.wait(2.5)
 					continue
 				end
 
-				stateStore.activeNpcId = selectedNpc.npcId
-				selectedRec.status = "in_progress"
-				selectedRec.lastAttempt = now
-				setStatus(string.format("Xử lý %s (%dm)", selectedNpc.name, math.floor(selectedNpc.dist)))
+				local target = chimneys[1]
+				setStatus(string.format("Bay tới ống khói %s (%dm)", target.name, math.floor(target.dist)))
+				if moveTo(root, target.part.CFrame * CFrame.new(0, 8, 0), token) then
+					local pos = target.part.Position
+					root.AssemblyLinearVelocity = Vector3.zero
+					fireAnyInteract(root, target.part, target.prompt)
+					-- Rơi vào ống khói
+					moveTo(root, CFrame.new(pos - Vector3.new(0, 6, 0)), token)
+					setStatus("Đang làm nhiệm vụ trong nhà...")
+					handleInsideHouse(root, pos, token)
 
-				local okExec, errExec = selectedHandler.execute(root, selectedNpc, token)
-				if not stateStore.running or token ~= stateStore.token then
-					break
+					-- Đánh dấu đã làm để bỏ qua ở vòng sau
+					state.completedChimneys[target.id] = os.clock() + 1800
+					state.deliveryCount += 1
+					setStatus("Xong ống khói, chuyển cái tiếp theo...")
 				end
 
-				if okExec then
-					selectedHandler.confirmCompleted(selectedNpc, selectedRec)
-					selectedRec.completedCount += 1
-					selectedRec.attempts = 0
-					selectedRec.lastError = nil
-					selectedRec.status = "completed"
-					setStatus("Hoàn tất chu kỳ: " .. selectedNpc.name)
-				else
-					selectedHandler.onError(selectedRec, errExec)
-					setStatus(string.format("Lỗi %s: %s", selectedNpc.name, tostring(errExec)))
-				end
-
-				stateStore.activeNpcId = nil
 				task.wait(0.6)
 			end
 			stopAll()
