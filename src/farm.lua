@@ -21,7 +21,7 @@ return function(ctx)
 	local BRING_RADIUS = 150
 	local LOCK_DRIFT = 4
 	local DONE_DEBOUNCE = 0.6
-	local START_COOLDOWN = 1.4
+	local START_COOLDOWN = 1.6
 	local START_TIMEOUT = 8
 	local BLIND_TIMEOUT = 150
 	local SPOT_DWELL = 4
@@ -42,7 +42,8 @@ return function(ctx)
 	}
 	local RACE = {
 		Poll = 4, V2 = "Alchemist", V3 = "Wenlocktoad",
-		V2Npc = { "Alchemist" }, V3Npc = { "arowe", "Arowe", "Wenlocktoad" },
+		V2Npc = { "Alchemist", "Nhà Giả Kim", "Alchemist NPC" },
+		V3Npc = { "arowe", "Arowe", "Wenlocktoad" },
 		Get = {
 			Ghoul = { { "Ectoplasm", "BuyCheck", 4 }, { "Ectoplasm", "Change", 4 } },
 			Cyborg = { { "CyborgTrainer", "Buy" } },
@@ -159,6 +160,7 @@ return function(ctx)
 		v2QuestAccepted = false,
 		v3QuestAccepted = false,
 		lastQuestCallAt = 0,
+		verifyStartedAt = 0,
 	}
 
 	local function setStatus(state, info)
@@ -402,29 +404,54 @@ return function(ctx)
 	local function resetMove() cancelTween() lastDist, progressGoal, fallbackUntil = nil, nil, 0 end
 	local function moveTo(root, goal)
 		local now = os.clock()
-		local dt = math.min(now - lastStep, 0.2); lastStep = now
 		local dist = (root.Position - goal.Position).Magnitude
 		root.AssemblyLinearVelocity = Vector3.zero
-		if not progressGoal or (progressGoal - goal.Position).Magnitude > 40 then lastDist, fallbackUntil, progressGoal = nil, 0, goal.Position end
-		if dist <= 18 then cancelTween() root.CFrame, lastDist = goal, nil return true end
-		if not lastDist then lastDist, lastCheck = dist, now
-		elseif now - lastCheck > 1.5 then
-			if lastDist - dist < 20 then fallbackUntil = now + 4 end
+		root.AssemblyAngularVelocity = Vector3.zero
+
+		-- Ngưỡng dừng mượt, chống giật/quét qua lại khi đã tới gần NPC/đích
+		if dist <= 12 then
+			cancelTween()
+			lastDist, progressGoal, fallbackUntil = nil, nil, 0
+			return true
+		end
+
+		if not progressGoal or (progressGoal - goal.Position).Magnitude > 30 then
+			lastDist, fallbackUntil, progressGoal = dist, 0, goal.Position
+		elseif now - lastCheck > 2.0 then
+			if lastDist - dist < 14 then
+				fallbackUntil = now + 2.5
+			end
 			lastDist, lastCheck = dist, now
 		end
-		if now < fallbackUntil then cancelTween() root.CFrame = root.CFrame:Lerp(goal, math.min(1, 150 * dt / dist)) return false end
-		if not activeTween or activeTween.PlaybackState ~= Enum.PlaybackState.Playing or (tweenGoal.Position - goal.Position).Magnitude > 12 then
+
+		if now < fallbackUntil then
 			cancelTween()
-			activeTween = ui.tween(root, dist / SPEED, { CFrame = goal }, Enum.EasingStyle.Linear)
+			local step = math.min(dist, SPEED * 0.08)
+			local dir = (goal.Position - root.Position).Unit
+			root.CFrame = CFrame.new(root.Position + dir * step, goal.Position)
+			return false
+		end
+
+		if not activeTween or activeTween.PlaybackState ~= Enum.PlaybackState.Playing or (tweenGoal.Position - goal.Position).Magnitude > 14 then
+			cancelTween()
+			local dur = math.clamp(dist / SPEED, 0.08, 5.0)
+			activeTween = ui.tween(root, dur, { CFrame = goal }, Enum.EasingStyle.Linear)
 			tweenGoal = goal
 		end
 		return false
 	end
 	local function hover(root, goal)
-		if anchorCFrame and (anchorCFrame.Position - goal.Position).Magnitude <= 12 then cancelTween() anchorCFrame = goal return true end
+		if anchorCFrame and (anchorCFrame.Position - goal.Position).Magnitude <= 10 then
+			cancelTween()
+			anchorCFrame = goal
+			return true
+		end
 		if anchorCFrame then anchorCFrame = nil clearForces(root) end
-		if moveTo(root, goal) then anchorCFrame = goal end
-		return anchorCFrame ~= nil
+		if moveTo(root, goal) then
+			anchorCFrame = goal
+			return true
+		end
+		return false
 	end
 	local function resetCombat() anchorCFrame, spotPos, spotSince, anchorMob, anchorPos, extraMob = nil, nil, nil, nil, nil, nil releaseMobs() end
 	local function leaveCombat() if anchorMob or extraMob then resetCombat() end end
@@ -510,10 +537,11 @@ return function(ctx)
 	end
 	function V.findNpc(from, word)
 		local best, bestDist = nil, math.huge
+		local lower = string.lower(word)
 		for _, place in ipairs({ workspace, RS }) do
 			local holder = place:FindFirstChild("NPCs")
 			for _, npc in ipairs(holder and holder:GetChildren() or {}) do
-				if npc:IsA("PVInstance") and string.find(npc.Name, word, 1, true) then
+				if npc:IsA("PVInstance") and string.find(string.lower(npc.Name), lower, 1, true) then
 					local pos = npc:GetPivot().Position
 					local d = (pos - from).Magnitude
 					if d < bestDist then best, bestDist = pos, d end
@@ -588,13 +616,36 @@ return function(ctx)
 	end
 	local function findRaceNpcObject(names, from)
 		local best, bestDist = nil, math.huge
+		local lowerNames = {}
+		for _, n in ipairs(names) do table.insert(lowerNames, string.lower(n)) end
+
+		local function matchName(raw)
+			local low = string.lower(tostring(raw))
+			for _, kw in ipairs(lowerNames) do
+				if string.find(low, kw, 1, true) then return true end
+			end
+			return false
+		end
+
 		for _, place in ipairs({ workspace, RS }) do
 			local holder = place:FindFirstChild("NPCs")
 			for _, npc in ipairs(holder and holder:GetChildren() or {}) do
-				if npc:IsA("PVInstance") and nameIn(npc.Name, names) then
+				if npc:IsA("PVInstance") and matchName(npc.Name) then
 					local pos = npc:GetPivot().Position
 					local d = (pos - from).Magnitude
 					if d < bestDist then best, bestDist = npc, d end
+				end
+			end
+		end
+		if best then return best end
+
+		-- Dò mở rộng trong workspace nếu NPC không nằm trong thư mục NPCs
+		for _, desc in ipairs(workspace:GetDescendants()) do
+			if (desc:IsA("Model") or desc:IsA("BasePart")) and matchName(desc.Name) then
+				local ok, piv = pcall(function() return desc:GetPivot().Position end)
+				if ok and piv then
+					local d = (piv - from).Magnitude
+					if d < bestDist then best, bestDist = desc, d end
 				end
 			end
 		end
@@ -616,7 +667,7 @@ return function(ctx)
 		return best
 	end
 	local function acceptRaceQuest(tier, npc)
-		if os.clock() - raceUpgrade.lastQuestCallAt < 3.0 then return false end
+		if os.clock() - raceUpgrade.lastQuestCallAt < 3.5 then return false end
 		raceUpgrade.lastQuestCallAt = os.clock()
 		local args = (tier == 2) and { "Alchemist", "1" } or { "Wenlocktoad", "1" }
 		local ok, res = V.invoke(args)
@@ -642,9 +693,10 @@ return function(ctx)
 	local function interactRaceNpc(names, root, tier)
 		local npc = findRaceNpcObject(names, root.Position)
 		if not npc then return false, "không thấy NPC" end
-		local target = npc:GetPivot() * CFrame.new(0, 3, 5)
+		-- Bay đúng phía trên NPC để ổn định và tránh lệch góc
+		local target = npc:GetPivot() * CFrame.new(0, 3.5, 0)
 		if not hover(root, target) then return false, "đang bay tới NPC" end
-		if os.clock() - raceUpgrade.lastInteractAt < 1.5 then return true, nil end
+		if os.clock() - raceUpgrade.lastInteractAt < 2.2 then return true, nil end
 		raceUpgrade.lastInteractAt = os.clock()
 
 		if tier == 2 and not raceUpgrade.v2QuestAccepted then
@@ -679,26 +731,30 @@ return function(ctx)
 			if ok and res then return true, nil end
 		end
 
-		if (tier == 2 and raceUpgrade.v2QuestAccepted) or (tier == 3 and raceUpgrade.v3QuestAccepted) then
+		-- Nếu đã ở sát NPC (mở dialog thành công như Video 2), không ép nhảy RECOVERY liên tục
+		if (root.Position - npc:GetPivot().Position).Magnitude <= 14 then
 			return true, nil
 		end
 
-		return false, "NPC không có prompt/click (đã thử CommF_)"
+		return false, "đang chờ tương tác NPC"
 	end
 	local function transitionRace(nextState)
 		raceUpgrade.state = nextState
 		raceUpgrade.stateEnteredAt = os.clock()
+		if nextState == RACE_STATES.VERIFY_V2 or nextState == RACE_STATES.VERIFY_V3 then
+			raceUpgrade.verifyStartedAt = os.clock()
+		end
 	end
 	local function recoverRace(reason, returnState)
 		raceUpgrade.attempts += 1
 		raceUpgrade.lastError = tostring(reason or "lỗi")
 		raceUpgrade.returnState = returnState or RACE_STATES.CHECK_RACE
-		raceUpgrade.retryAfter = os.clock() + math.min(60, 5 * raceUpgrade.attempts)
+		raceUpgrade.retryAfter = os.clock() + math.min(20, 3 * raceUpgrade.attempts)
 		transitionRace(RACE_STATES.RECOVERY)
 	end
 	local function stepRaceUpgrade(root)
 		local now = os.clock()
-		if now - raceUpgrade.stateEnteredAt > 60 and raceUpgrade.state ~= RACE_STATES.COMPLETE then
+		if now - raceUpgrade.stateEnteredAt > 90 and raceUpgrade.state ~= RACE_STATES.COMPLETE then
 			recoverRace("timeout " .. raceUpgrade.state, RACE_STATES.CHECK_RACE)
 		end
 
@@ -778,6 +834,8 @@ return function(ctx)
 			if v >= 2 then
 				raceUpgrade.attempts = 0
 				transitionRace(RACE_STATES.SELECT_TARGET_VERSION)
+			elseif now - raceUpgrade.verifyStartedAt < 8 then
+				setStatus("Race", "V2: đang đợi xác nhận...")
 			else
 				recoverRace("chưa xác nhận V2", RACE_STATES.UPGRADE_V2)
 			end
@@ -807,6 +865,8 @@ return function(ctx)
 			if v >= 3 then
 				raceUpgrade.attempts = 0
 				transitionRace(RACE_STATES.COMPLETE)
+			elseif now - raceUpgrade.verifyStartedAt < 8 then
+				setStatus("Race", "V3: đang đợi xác nhận...")
 			else
 				recoverRace("chưa xác nhận V3", RACE_STATES.UPGRADE_V3)
 			end
@@ -890,7 +950,7 @@ return function(ctx)
 			if q.CFrameQuest and q.CFrameQuest.Position.Magnitude > 5 then
 				local distNpc = (root.Position - q.CFrameQuest.Position).Magnitude
 				if distNpc > 12 then
-					if not hover(root, q.CFrameQuest * CFrame.new(0, 3, 4)) then
+					if not hover(root, q.CFrameQuest * CFrame.new(0, 3.5, 0)) then
 						setStatus("NPC", q.QuestName)
 						return
 					end
@@ -1023,6 +1083,7 @@ return function(ctx)
 			raceUpgrade.v2QuestAccepted = false
 			raceUpgrade.v3QuestAccepted = false
 			raceUpgrade.lastQuestCallAt = 0
+			raceUpgrade.verifyStartedAt = 0
 			transitionRace(RACE_STATES.CHECK_RACE)
 		elseif mode == "GetRace" then
 			V.ghoulNotified = false
