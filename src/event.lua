@@ -27,6 +27,21 @@ return function(ctx)
 		WAIT_AND_RESCAN = "WAIT_AND_RESCAN",
 	}
 
+	local ROOM_STATES = {
+		ENTER_CHIMNEY = "ENTER_CHIMNEY",
+		VERIFY_INSIDE = "VERIFY_INSIDE",
+		SCAN_ROOM_NPC = "SCAN_ROOM_NPC",
+		WAIT = "WAIT",
+		RESCAN_ROOM_NPC = "RESCAN_ROOM_NPC",
+		SELECT_QUEST_NPC = "SELECT_QUEST_NPC",
+		MOVE_TO_NPC = "MOVE_TO_NPC",
+		VERIFY_DISTANCE = "VERIFY_DISTANCE",
+		INTERACT_NPC = "INTERACT_NPC",
+		VERIFY_QUEST_ACCEPTED = "VERIFY_QUEST_ACCEPTED",
+		CONTINUE_QUEST = "CONTINUE_QUEST",
+		RECOVERY = "RECOVERY",
+	}
+
 	local CHIMNEY_STATUS = {
 		AVAILABLE = "AVAILABLE",
 		SELECTED = "SELECTED",
@@ -37,7 +52,7 @@ return function(ctx)
 		FAILED = "FAILED",
 	}
 
-	local NPC_KEYWORDS = { "santa", "elf", "christmas", "holiday", "north pole", "northpole" }
+	local NPC_KEYWORDS = { "santa", "elf", "christmas", "holiday", "north pole", "northpole", "quest", "npc" }
 	local EXCLUDE_KEYWORDS = { "pillow", "bed", "chair", "table", "prop", "decor", "sock", "stocking", "tree" }
 	local CHIMNEY_KEYWORDS = { "chimney" }
 	local UNAVAILABLE_PHRASES = {
@@ -56,6 +71,7 @@ return function(ctx)
 	local manager = {
 		enabled = false,
 		state = STATES.IDLE,
+		roomState = ROOM_STATES.ENTER_CHIMNEY,
 		stateEnteredAt = 0,
 		token = 0,
 		activeTween = nil,
@@ -75,10 +91,10 @@ return function(ctx)
 		lastUnavailableAt = 0,
 		lastUnavailableText = nil,
 		nextStateAfterRecovery = STATES.FIND_NEXT_CHIMNEY,
-		failedMovePositions = {}, -- [coordKey] = retryAfter
+		failedMovePositions = {},
 
-		npcStates = {},      -- [key] = { accepted, completed, attempts, cooldownUntil, lastSignature, lastError }
-		chimneyStates = {},  -- [key] = { status, lastCycleId, attempts, cooldownUntil, retryAfter, lastSignature, lastError }
+		npcStates = {},
+		chimneyStates = {},
 		npcHandlers = {},
 		chimneyHandlers = {},
 	}
@@ -258,6 +274,7 @@ return function(ctx)
 			if parent:IsA("Model") then
 				return parent.PrimaryPart
 					or parent:FindFirstChild("HumanoidRootPart")
+					or parent:FindFirstChild("Head")
 					or parent:FindFirstChildWhichIsA("BasePart", true)
 			end
 		end
@@ -317,10 +334,11 @@ return function(ctx)
 		return false, "no_valid_interaction"
 	end
 
-	local function moveToTarget(root, targetCFrame, token, timeoutSec)
+	local function moveToTarget(root, targetCFrame, token, timeoutSec, stopRadius)
 		if not root or not root.Parent then return false, "missing_root" end
+		local arriveRadius = stopRadius or 10
 		local dist = (root.Position - targetCFrame.Position).Magnitude
-		if dist <= 8 then
+		if dist <= math.min(8, arriveRadius) then
 			root.CFrame = targetCFrame
 			root.AssemblyLinearVelocity = Vector3.zero
 			root.AssemblyAngularVelocity = Vector3.zero
@@ -329,7 +347,7 @@ return function(ctx)
 
 		if farm and type(farm.hover) == "function" then
 			local ok = pcall(function() farm.hover(root, targetCFrame) end)
-			if ok and root.Parent and (root.Position - targetCFrame.Position).Magnitude <= 14 then
+			if ok and root.Parent and (root.Position - targetCFrame.Position).Magnitude <= (arriveRadius + 4) then
 				return true, nil
 			end
 		end
@@ -350,7 +368,7 @@ return function(ctx)
 				cancelMovement()
 				return false, "root_lost"
 			end
-			if (root.Position - targetCFrame.Position).Magnitude <= 10 then
+			if (root.Position - targetCFrame.Position).Magnitude <= arriveRadius then
 				cancelMovement()
 				root.AssemblyLinearVelocity = Vector3.zero
 				root.AssemblyAngularVelocity = Vector3.zero
@@ -360,7 +378,7 @@ return function(ctx)
 		end
 
 		cancelMovement()
-		if root.Parent and (root.Position - targetCFrame.Position).Magnitude <= 15 then
+		if root.Parent and (root.Position - targetCFrame.Position).Magnitude <= (arriveRadius + 5) then
 			return true, nil
 		end
 		return false, "move_timeout"
@@ -418,6 +436,49 @@ return function(ctx)
 		end
 
 		for _, r in ipairs(roots) do walk(r, 1) end
+		table.sort(list, function(a, b) return a.dist < b.dist end)
+		return list
+	end
+
+	local function scanRoomNpcs(originPos, maxRadius)
+		local list = {}
+		local seen = {}
+		local radius = maxRadius or 95
+
+		for _, desc in ipairs(workspace:GetDescendants()) do
+			if desc:IsA("Model") and (desc:FindFirstChildOfClass("Humanoid") ~= nil or desc:FindFirstChild("Head") ~= nil) then
+				if desc ~= player.Character then
+					local lower = normalizeText(desc.Name)
+					local prompt = findPrompt(desc, nil)
+					local click = findClickDetector(desc, nil)
+					if (prompt ~= nil or click ~= nil or containsAny(lower, NPC_KEYWORDS))
+						and not containsAny(lower, EXCLUDE_KEYWORDS)
+						and not containsAny(lower, CHIMNEY_KEYWORDS)
+					then
+						local part = resolveAnchorPart(desc)
+						if part and part.Parent then
+							local dist = (part.Position - originPos).Magnitude
+							if dist <= radius then
+								local key = buildKey(desc)
+								if not seen[key] then
+									seen[key] = true
+									table.insert(list, {
+										key = key,
+										name = desc.Name,
+										instance = desc,
+										part = part,
+										prompt = prompt,
+										click = click,
+										dist = dist,
+									})
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+
 		table.sort(list, function(a, b) return a.dist < b.dist end)
 		return list
 	end
@@ -522,7 +583,241 @@ return function(ctx)
 		return handler
 	end
 
-	-- Giữ nguyên bộ xử lý riêng cho từng ống khói + quản lý trạng thái chi tiết
+	-- Luồng xử lý bên trong phòng sau khi vào ống khói
+	local function runRoomQuestFlow(root, chEntry, chRec, token, execStartedAt)
+		local roomState = ROOM_STATES.ENTER_CHIMNEY
+		local roomStartedAt = os.clock()
+		local rescanCount = 0
+		local maxRescans = 3
+		local roomNpc = nil
+		local roomNpcRec = nil
+		local roomNpcHandler = nil
+		local lastInteractAt = 0
+		local roomTimeout = 35
+
+		while manager.enabled and token == manager.token and gui.Parent do
+			local hum, curRoot = getCharacterParts()
+			if not hum or not curRoot then
+				return "FAILED", "Mất nhân vật khi ở trong phòng"
+			end
+			root = curRoot
+
+			if manager.lastUnavailableAt >= execStartedAt then
+				return "UNAVAILABLE", manager.lastUnavailableText or "Giờ không có ai ở nhà, thử ống khói khác xem!"
+			end
+
+			if (os.clock() - roomStartedAt) > roomTimeout then
+				return "NO_CONFIRM", "Timeout xử lý NPC trong phòng"
+			end
+
+			if roomState == ROOM_STATES.ENTER_CHIMNEY then
+				setStatus("EXECUTE_QUEST: " .. chEntry.name .. " (" .. roomState .. ")")
+				local promptBefore = findPrompt(chEntry.instance, chEntry.part)
+				chRec.lastSignature = getPromptSignature(promptBefore)
+				local okInteract, reason = triggerValidInteraction(chEntry)
+				if not okInteract then
+					return "FAILED", reason
+				end
+				lastInteractAt = os.clock()
+				roomState = ROOM_STATES.VERIFY_INSIDE
+
+			elseif roomState == ROOM_STATES.VERIFY_INSIDE then
+				setStatus("EXECUTE_QUEST: " .. chEntry.name .. " (" .. roomState .. ")")
+				local deadline = os.clock() + 2.5
+				local insideOk = false
+				while manager.enabled and token == manager.token and os.clock() < deadline do
+					if manager.lastUnavailableAt >= execStartedAt then
+						return "UNAVAILABLE", manager.lastUnavailableText or "Giờ không có ai ở nhà, thử ống khói khác xem!"
+					end
+					local _, r = getCharacterParts()
+					if r then
+						local distFromChimney = chEntry.part and chEntry.part.Parent and (r.Position - chEntry.part.Position).Magnitude or 999
+						local roomFound = scanRoomNpcs(r.Position, 95)
+						if distFromChimney >= 10 or #roomFound > 0 then
+							insideOk = true
+							break
+						end
+					end
+					task.wait(0.25)
+				end
+				if insideOk then
+					roomState = ROOM_STATES.SCAN_ROOM_NPC
+				else
+					roomState = ROOM_STATES.WAIT
+				end
+
+			elseif roomState == ROOM_STATES.SCAN_ROOM_NPC then
+				setStatus("EXECUTE_QUEST: " .. chEntry.name .. " (" .. roomState .. ")")
+				local found = scanRoomNpcs(root.Position, 110)
+				if #found > 0 then
+					manager.npcs = found
+					roomState = ROOM_STATES.SELECT_QUEST_NPC
+				else
+					roomState = ROOM_STATES.WAIT
+				end
+
+			elseif roomState == ROOM_STATES.WAIT then
+				if rescanCount >= maxRescans then
+					return "NO_CONFIRM", "Không tìm thấy NPC trong phòng sau khi quét lại"
+				end
+				setStatus("EXECUTE_QUEST: " .. chEntry.name .. " (WAIT " .. tostring(rescanCount + 1) .. ")")
+				task.wait(1.0)
+				roomState = ROOM_STATES.RESCAN_ROOM_NPC
+
+			elseif roomState == ROOM_STATES.RESCAN_ROOM_NPC then
+				rescanCount += 1
+				setStatus("EXECUTE_QUEST: " .. chEntry.name .. " (" .. roomState .. ")")
+				local found = scanRoomNpcs(root.Position, 130)
+				if #found > 0 then
+					manager.npcs = found
+					roomState = ROOM_STATES.SELECT_QUEST_NPC
+				else
+					roomState = ROOM_STATES.WAIT
+				end
+
+			elseif roomState == ROOM_STATES.SELECT_QUEST_NPC then
+				setStatus("EXECUTE_QUEST: " .. chEntry.name .. " (" .. roomState .. ")")
+				local now = os.clock()
+				local picked = nil
+				for _, entry in ipairs(manager.npcs) do
+					local rec = getStateRecord(manager.npcStates, entry.key, false)
+					local handler = getNpcHandler(entry)
+					local okCond = handler.checkQuest(entry, rec, now)
+					if okCond and not rec.accepted then
+						picked = entry
+						roomNpcRec = rec
+						roomNpcHandler = handler
+						break
+					end
+				end
+
+				if not picked then
+					if rescanCount < maxRescans then
+						roomState = ROOM_STATES.WAIT
+					else
+						return "NO_CONFIRM", "Không có NPC nhiệm vụ khả dụng trong phòng"
+					end
+				else
+					roomNpc = picked
+					manager.currentNpc = picked
+					manager.currentNpcHandler = roomNpcHandler
+					roomState = ROOM_STATES.MOVE_TO_NPC
+				end
+
+			elseif roomState == ROOM_STATES.MOVE_TO_NPC then
+				if not roomNpc or not roomNpc.instance or not roomNpc.instance.Parent or not roomNpc.part or not roomNpc.part.Parent then
+					roomState = ROOM_STATES.RECOVERY
+					continue
+				end
+				setStatus("EXECUTE_QUEST: " .. chEntry.name .. " -> " .. roomNpc.name)
+				local goal = roomNpc.part.CFrame * CFrame.new(0, 2.5, 3.5)
+				local okMove, moveErr = moveToTarget(root, goal, token, 4.5, 11)
+				if not manager.enabled or token ~= manager.token then
+					return "FAILED", "cancelled"
+				end
+				if okMove then
+					roomState = ROOM_STATES.VERIFY_DISTANCE
+				else
+					manager.lastError = moveErr or "Di chuyển tới NPC thất bại"
+					roomState = ROOM_STATES.RECOVERY
+				end
+
+			elseif roomState == ROOM_STATES.VERIFY_DISTANCE then
+				if not roomNpc or not roomNpc.instance or not roomNpc.instance.Parent or not roomNpc.part or not roomNpc.part.Parent then
+					roomState = ROOM_STATES.SCAN_ROOM_NPC
+					continue
+				end
+				setStatus("EXECUTE_QUEST: VERIFY_DISTANCE " .. roomNpc.name)
+				local dist = (root.Position - roomNpc.part.Position).Magnitude
+				if dist <= 16 then
+					roomState = ROOM_STATES.INTERACT_NPC
+				else
+					roomState = ROOM_STATES.MOVE_TO_NPC
+				end
+
+			elseif roomState == ROOM_STATES.INTERACT_NPC then
+				if not roomNpc or not roomNpc.instance or not roomNpc.instance.Parent or not roomNpc.part or not roomNpc.part.Parent then
+					roomState = ROOM_STATES.SCAN_ROOM_NPC
+					continue
+				end
+				setStatus("EXECUTE_QUEST: INTERACT_NPC " .. roomNpc.name)
+				local prompt = findPrompt(roomNpc.instance, roomNpc.part)
+				roomNpcRec.lastSignature = getPromptSignature(prompt)
+				local okInteract, reason = triggerValidInteraction(roomNpc)
+				if not okInteract then
+					if roomNpcHandler and roomNpcRec then
+						roomNpcHandler.onError(roomNpcRec, reason)
+					end
+					manager.lastError = reason
+					roomState = ROOM_STATES.RECOVERY
+				else
+					lastInteractAt = os.clock()
+					roomState = ROOM_STATES.VERIFY_QUEST_ACCEPTED
+				end
+
+			elseif roomState == ROOM_STATES.VERIFY_QUEST_ACCEPTED then
+				setStatus("EXECUTE_QUEST: VERIFY_QUEST_ACCEPTED " .. (roomNpc and roomNpc.name or ""))
+				local deadline = os.clock() + 2.0
+				local accepted = false
+				while manager.enabled and token == manager.token and os.clock() < deadline do
+					if manager.lastUnavailableAt >= execStartedAt then
+						return "UNAVAILABLE", manager.lastUnavailableText or "Giờ không có ai ở nhà, thử ống khói khác xem!"
+					end
+					if roomNpc and roomNpc.instance and roomNpc.instance.Parent then
+						local promptAfter = findPrompt(roomNpc.instance, roomNpc.part)
+						local sigAfter = getPromptSignature(promptAfter)
+						if roomNpcRec.lastSignature ~= "" and sigAfter ~= roomNpcRec.lastSignature then
+							accepted = true
+							break
+						end
+						if promptAfter ~= nil and not promptAfter.Enabled then
+							accepted = true
+							break
+						end
+					end
+					task.wait(0.25)
+				end
+
+				if accepted then
+					roomNpcRec.accepted = true
+					roomNpcRec.attempts = 0
+					roomNpcRec.lastError = nil
+					roomState = ROOM_STATES.CONTINUE_QUEST
+				else
+					if roomNpcRec then
+						roomNpcRec.attempts += 1
+						if roomNpcRec.attempts >= 2 then
+							roomNpcHandler.onError(roomNpcRec, "Chưa xác nhận nhận nhiệm vụ")
+							return "NO_CONFIRM", "Không xác nhận được phản hồi nhận nhiệm vụ từ NPC"
+						end
+					end
+					roomState = ROOM_STATES.INTERACT_NPC
+				end
+
+			elseif roomState == ROOM_STATES.CONTINUE_QUEST then
+				setStatus("EXECUTE_QUEST: CONTINUE_QUEST " .. (roomNpc and roomNpc.name or chEntry.name))
+				return "COMPLETED", nil
+
+			elseif roomState == ROOM_STATES.RECOVERY then
+				setStatus("EXECUTE_QUEST: RECOVERY (" .. tostring(manager.lastError or "kiểm tra phòng") .. ")")
+				cancelMovement()
+				task.wait(0.8)
+				local refreshed = scanRoomNpcs(root.Position, 130)
+				if #refreshed > 0 then
+					manager.npcs = refreshed
+					roomState = ROOM_STATES.SELECT_QUEST_NPC
+				elseif rescanCount < maxRescans then
+					roomState = ROOM_STATES.WAIT
+				else
+					return "NO_CONFIRM", manager.lastError or "Không thể tiếp cận NPC trong phòng"
+				end
+			end
+		end
+
+		return "FAILED", "cancelled"
+	end
+
+	-- Giữ nguyên bộ xử lý riêng cho từng ống khói
 	local function getChimneyHandler(chEntry)
 		local key = chEntry.key
 		if manager.chimneyHandlers[key] then
@@ -576,49 +871,28 @@ return function(ctx)
 				return true, nil
 			end,
 
-			execute = function(root, entry, rec, token)
+			execute = function(root, entry, rec, token, execStartedAt)
 				local okPos, posErr = handler.verifyPosition(root, entry)
 				if not okPos then
-					return false, posErr
+					return "FAILED", posErr
 				end
 				if not manager.enabled or token ~= manager.token then
-					return false, "cancelled"
+					return "FAILED", "cancelled"
 				end
 
 				manager.lastUnavailableAt = 0
 				manager.lastUnavailableText = nil
 
-				local prompt = findPrompt(entry.instance, entry.part)
-				rec.lastSignature = getPromptSignature(prompt)
-
-				local okInteract, reason = triggerValidInteraction(entry)
-				if not okInteract then
-					return false, reason
-				end
-				return true, nil
+				return runRoomQuestFlow(root, entry, rec, token, execStartedAt)
 			end,
 
 			verifyResult = function(root, entry, rec, execStartedAt)
-				local deadline = os.clock() + 2.2
-				while manager.enabled and os.clock() < deadline do
-					if manager.lastUnavailableAt >= execStartedAt then
-						return "UNAVAILABLE", manager.lastUnavailableText or "Giờ không có ai ở nhà, thử ống khói khác xem!"
-					end
-					if not entry.instance or not entry.instance.Parent or not entry.part or not entry.part.Parent then
-						return "COMPLETED", nil
-					end
-					local promptAfter = findPrompt(entry.instance, entry.part)
-					local sigAfter = getPromptSignature(promptAfter)
-					if rec.lastSignature ~= "" and sigAfter ~= rec.lastSignature then
-						return "COMPLETED", nil
-					end
-					if promptAfter ~= nil and not promptAfter.Enabled then
-						return "COMPLETED", nil
-					end
-					task.wait(0.25)
+				if manager.lastUnavailableAt >= execStartedAt then
+					return "UNAVAILABLE", manager.lastUnavailableText or "Giờ không có ai ở nhà, thử ống khói khác xem!"
 				end
-
-				-- Không nhận diện được tín hiệu hoàn tất rõ ràng -> không báo hoàn thành giả
+				if rec.status == CHIMNEY_STATUS.COMPLETED then
+					return "COMPLETED", nil
+				end
 				if root and root.Parent and entry.part and entry.part.Parent then
 					return "NO_CONFIRM", "Không có phản hồi xác nhận hoàn thành"
 				end
@@ -726,8 +1000,7 @@ return function(ctx)
 			local now = os.clock()
 			local stateElapsed = now - manager.stateEnteredAt
 
-			-- Bảo vệ treo trạng thái vô thời hạn
-			if stateElapsed > 25 and manager.state ~= STATES.WAIT_AND_RESCAN then
+			if stateElapsed > 45 and manager.state ~= STATES.WAIT_AND_RESCAN then
 				enterRecovery("Timeout trạng thái " .. manager.state, STATES.WAIT_AND_RESCAN, false)
 				continue
 			end
@@ -746,29 +1019,6 @@ return function(ctx)
 			elseif manager.state == STATES.SELECT_CHIMNEY then
 				setStatus("SELECT_CHIMNEY")
 				if selectNextAvailableChimney(now) then
-					-- Nếu có NPC chưa nhận quest trong chu kỳ thì nhận trước 1 lần
-					local npcTarget = nil
-					for _, npc in ipairs(manager.npcs) do
-						local nRec = getStateRecord(manager.npcStates, npc.key, false)
-						local nHandler = getNpcHandler(npc)
-						local okNpc = nHandler.checkQuest(npc, nRec, now)
-						if okNpc and not nRec.accepted then
-							npcTarget = npc
-							manager.currentNpc = npc
-							manager.currentNpcHandler = nHandler
-							break
-						end
-					end
-
-					if npcTarget then
-						local nRec = getStateRecord(manager.npcStates, npcTarget.key, false)
-						local okQuest, qErr = manager.currentNpcHandler.acceptQuest(root, npcTarget, nRec, token)
-						if not manager.enabled or token ~= manager.token then break end
-						if not okQuest then
-							manager.currentNpcHandler.onError(nRec, qErr)
-						end
-					end
-
 					transitionTo(STATES.MOVE_TO_CHIMNEY)
 				else
 					transitionTo(STATES.WAIT_AND_RESCAN)
@@ -784,7 +1034,7 @@ return function(ctx)
 				setStatus("MOVE_TO_CHIMNEY: " .. manager.currentChimney.name)
 
 				local goal = manager.currentChimneyHandler.getApproachCFrame(manager.currentChimney)
-				local okMove, moveErr = moveToTarget(root, goal, token, 5.0)
+				local okMove, moveErr = moveToTarget(root, goal, token, 5.0, 10)
 				if not manager.enabled or token ~= manager.token then break end
 
 				if okMove then
@@ -816,15 +1066,17 @@ return function(ctx)
 				execStartedAt = os.clock()
 				setStatus("EXECUTE_QUEST: " .. manager.currentChimney.name)
 
-				local okExec, execErr = manager.currentChimneyHandler.execute(root, manager.currentChimney, rec, token)
+				local roomOutcome, roomDetail = manager.currentChimneyHandler.execute(root, manager.currentChimney, rec, token, execStartedAt)
 				if not manager.enabled or token ~= manager.token then break end
 
-				if okExec then
+				if roomOutcome == "COMPLETED" then
+					rec.status = CHIMNEY_STATUS.COMPLETED
 					transitionTo(STATES.VERIFY_RESULT)
-				elseif matchesUnavailablePhrase(execErr) then
+				elseif roomOutcome == "UNAVAILABLE" then
+					manager.lastError = roomDetail
 					transitionTo(STATES.SKIP_UNAVAILABLE)
 				else
-					enterRecovery(execErr or "Tương tác thất bại", STATES.FIND_NEXT_CHIMNEY, false)
+					enterRecovery(roomDetail or "Xử lý trong phòng thất bại", STATES.FIND_NEXT_CHIMNEY, false)
 				end
 
 			elseif manager.state == STATES.VERIFY_RESULT then
