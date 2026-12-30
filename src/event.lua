@@ -8,32 +8,47 @@ return function(ctx)
 	local ui = ctx.ui
 	local farm = ctx.farm
 
-	-- Giữ nguyên 1 tab Event và 1 toggle Auto Christmas Chimney; không thêm chức năng/UI phụ
+	-- Giữ nguyên tab Event và toggle Auto Christmas Chimney; không thêm chức năng/UI phụ
 	local page = ctx.pages["Event"] or ui.createTab("🎉", "Event")
 
 	local STATES = {
 		IDLE = "IDLE",
 		SCAN_NPC = "SCAN_NPC",
 		SCAN_CHIMNEY = "SCAN_CHIMNEY",
-		SELECT_NPC = "SELECT_NPC",
-		CHECK_QUEST = "CHECK_QUEST",
-		ACCEPT_QUEST = "ACCEPT_QUEST",
-		FIND_CHIMNEY = "FIND_CHIMNEY",
+		SELECT_CHIMNEY = "SELECT_CHIMNEY",
 		MOVE_TO_CHIMNEY = "MOVE_TO_CHIMNEY",
-		CHECK_DISTANCE = "CHECK_DISTANCE",
-		EXECUTE = "EXECUTE",
-		VERIFY = "VERIFY",
-		NEXT_CHIMNEY = "NEXT_CHIMNEY",
-		NEXT_NPC = "NEXT_NPC",
-		COMPLETE = "COMPLETE",
+		VERIFY_POSITION = "VERIFY_POSITION",
+		EXECUTE_QUEST = "EXECUTE_QUEST",
+		VERIFY_RESULT = "VERIFY_RESULT",
+		SKIP_UNAVAILABLE = "SKIP_UNAVAILABLE",
+		FIND_NEXT_CHIMNEY = "FIND_NEXT_CHIMNEY",
 		RECOVERY = "RECOVERY",
+		COMPLETE = "COMPLETE",
+		WAIT_AND_RESCAN = "WAIT_AND_RESCAN",
+	}
+
+	local CHIMNEY_STATUS = {
+		AVAILABLE = "AVAILABLE",
+		SELECTED = "SELECTED",
+		MOVING = "MOVING",
+		EXECUTING = "EXECUTING",
+		COMPLETED = "COMPLETED",
+		UNAVAILABLE = "UNAVAILABLE",
+		FAILED = "FAILED",
 	}
 
 	local NPC_KEYWORDS = { "santa", "elf", "christmas", "holiday", "north pole", "northpole" }
 	local EXCLUDE_KEYWORDS = { "pillow", "bed", "chair", "table", "prop", "decor", "sock", "stocking", "tree" }
 	local CHIMNEY_KEYWORDS = { "chimney" }
+	local UNAVAILABLE_PHRASES = {
+		"không có ai ở nhà",
+		"thử ống khói khác",
+		"no one is home",
+		"try another chimney",
+		"occupied",
+		"unavailable",
+	}
 
-	-- Cho phép inject cấu hình riêng theo từng NPC/ống khói nếu project có dữ liệu xác minh
 	local config = type(ctx.chimneyConfig) == "table" and ctx.chimneyConfig or {}
 	local npcConfigMap = type(config.npcs) == "table" and config.npcs or {}
 	local chimneyConfigMap = type(config.chimneys) == "table" and config.chimneys or {}
@@ -41,14 +56,15 @@ return function(ctx)
 	local manager = {
 		enabled = false,
 		state = STATES.IDLE,
+		stateEnteredAt = 0,
 		token = 0,
 		activeTween = nil,
 		noclipConn = nil,
+		uiWatchConns = {},
 
 		npcs = {},
 		chimneys = {},
-		npcCursor = 1,
-		chimneyCursor = 1,
+		cycleId = 0,
 
 		currentNpc = nil,
 		currentNpcHandler = nil,
@@ -56,12 +72,15 @@ return function(ctx)
 		currentChimneyHandler = nil,
 
 		lastError = nil,
-		returnStateAfterRecovery = STATES.SCAN_NPC,
+		lastUnavailableAt = 0,
+		lastUnavailableText = nil,
+		nextStateAfterRecovery = STATES.FIND_NEXT_CHIMNEY,
+		failedMovePositions = {}, -- [coordKey] = retryAfter
 
 		npcStates = {},      -- [key] = { accepted, completed, attempts, cooldownUntil, lastSignature, lastError }
-		chimneyStates = {},  -- [key] = { completed, attempts, cooldownUntil, lastSignature, lastError }
-		npcHandlers = {},    -- [key] = handler riêng cho từng NPC
-		chimneyHandlers = {},-- [key] = handler riêng cho từng ống khói
+		chimneyStates = {},  -- [key] = { status, lastCycleId, attempts, cooldownUntil, retryAfter, lastSignature, lastError }
+		npcHandlers = {},
+		chimneyHandlers = {},
 	}
 
 	local statusLabel = ui.make("TextLabel", {
@@ -84,14 +103,85 @@ return function(ctx)
 		end
 	end
 
-	local function getStateRecord(map, key)
+	local function transitionTo(nextState)
+		manager.state = nextState
+		manager.stateEnteredAt = os.clock()
+	end
+
+	local function normalizeText(text)
+		return string.lower(tostring(text or ""))
+	end
+
+	local function matchesUnavailablePhrase(text)
+		local lower = normalizeText(text)
+		for _, phrase in ipairs(UNAVAILABLE_PHRASES) do
+			if string.find(lower, phrase, 1, true) ~= nil then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function recordUnavailableText(text)
+		if type(text) == "string" and matchesUnavailablePhrase(text) then
+			manager.lastUnavailableAt = os.clock()
+			manager.lastUnavailableText = text
+		end
+	end
+
+	local function clearUiWatchers()
+		for _, conn in ipairs(manager.uiWatchConns) do
+			pcall(function() conn:Disconnect() end)
+		end
+		table.clear(manager.uiWatchConns)
+	end
+
+	local function hookTextInstance(inst)
+		if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+			recordUnavailableText(inst.Text)
+			local conn = inst:GetPropertyChangedSignal("Text"):Connect(function()
+				if manager.enabled then
+					recordUnavailableText(inst.Text)
+				end
+			end)
+			table.insert(manager.uiWatchConns, conn)
+		end
+	end
+
+	local function attachUnavailableWatcher()
+		clearUiWatchers()
+		local playerGui = player:FindFirstChildOfClass("PlayerGui")
+		if not playerGui then return end
+
+		for _, desc in ipairs(playerGui:GetDescendants()) do
+			hookTextInstance(desc)
+		end
+
+		local addConn = playerGui.DescendantAdded:Connect(function(desc)
+			if not manager.enabled then return end
+			hookTextInstance(desc)
+			if desc:IsA("TextLabel") or desc:IsA("TextButton") or desc:IsA("TextBox") then
+				task.defer(function()
+					if manager.enabled then
+						recordUnavailableText(desc.Text)
+					end
+				end)
+			end
+		end)
+		table.insert(manager.uiWatchConns, addConn)
+	end
+
+	local function getStateRecord(map, key, isChimney)
 		local rec = map[key]
 		if not rec then
 			rec = {
+				status = isChimney and CHIMNEY_STATUS.AVAILABLE or "IDLE",
 				accepted = false,
 				completed = false,
+				lastCycleId = 0,
 				attempts = 0,
 				cooldownUntil = 0,
+				retryAfter = 0,
 				lastSignature = "",
 				lastError = nil,
 			}
@@ -135,7 +225,7 @@ return function(ctx)
 	end
 
 	local function containsAny(text, keywords)
-		local lower = string.lower(tostring(text or ""))
+		local lower = normalizeText(text)
 		for _, kw in ipairs(keywords) do
 			if string.find(lower, kw, 1, true) ~= nil then
 				return true
@@ -147,6 +237,10 @@ return function(ctx)
 	local function buildKey(obj)
 		local ok, full = pcall(function() return obj:GetFullName() end)
 		return ok and full or tostring(obj.Name)
+	end
+
+	local function coordKey(pos)
+		return string.format("%d_%d_%d", math.floor(pos.X / 12), math.floor(pos.Y / 12), math.floor(pos.Z / 12))
 	end
 
 	local function resolveAnchorPart(obj)
@@ -223,24 +317,24 @@ return function(ctx)
 		return false, "no_valid_interaction"
 	end
 
-	local function moveToTarget(root, targetCFrame, token)
-		if not root or not root.Parent then return false end
+	local function moveToTarget(root, targetCFrame, token, timeoutSec)
+		if not root or not root.Parent then return false, "missing_root" end
 		local dist = (root.Position - targetCFrame.Position).Magnitude
 		if dist <= 8 then
 			root.CFrame = targetCFrame
 			root.AssemblyLinearVelocity = Vector3.zero
 			root.AssemblyAngularVelocity = Vector3.zero
-			return true
+			return true, nil
 		end
 
 		if farm and type(farm.hover) == "function" then
 			local ok = pcall(function() farm.hover(root, targetCFrame) end)
 			if ok and root.Parent and (root.Position - targetCFrame.Position).Magnitude <= 14 then
-				return true
+				return true, nil
 			end
 		end
 
-		local duration = math.clamp(dist / 220, 0.1, 5.0)
+		local duration = math.clamp(dist / 220, 0.1, math.min(timeoutSec or 5.0, 6.0))
 		cancelMovement()
 		local tween = TweenService:Create(
 			root,
@@ -250,20 +344,26 @@ return function(ctx)
 		manager.activeTween = tween
 		tween:Play()
 
-		local deadline = os.clock() + duration + 0.45
+		local deadline = os.clock() + duration + 0.5
 		while manager.enabled and token == manager.token and os.clock() < deadline do
-			if not root.Parent then break end
+			if not root.Parent then
+				cancelMovement()
+				return false, "root_lost"
+			end
 			if (root.Position - targetCFrame.Position).Magnitude <= 10 then
 				cancelMovement()
 				root.AssemblyLinearVelocity = Vector3.zero
 				root.AssemblyAngularVelocity = Vector3.zero
-				return true
+				return true, nil
 			end
 			task.wait(0.05)
 		end
 
 		cancelMovement()
-		return root.Parent ~= nil and (root.Position - targetCFrame.Position).Magnitude <= 15
+		if root.Parent and (root.Position - targetCFrame.Position).Magnitude <= 15 then
+			return true, nil
+		end
+		return false, "move_timeout"
 	end
 
 	local function getScanRoots()
@@ -284,7 +384,7 @@ return function(ctx)
 		local function walk(container, depth)
 			if depth > 5 then return end
 			for _, obj in ipairs(container:GetChildren()) do
-				local lower = string.lower(obj.Name)
+				local lower = normalizeText(obj.Name)
 				local isHumanoidNpc = obj:IsA("Model") and (obj:FindFirstChildOfClass("Humanoid") ~= nil or obj:FindFirstChild("Head") ~= nil)
 				local prompt = findPrompt(obj, nil)
 				local click = findClickDetector(obj, nil)
@@ -361,7 +461,7 @@ return function(ctx)
 		return list
 	end
 
-	-- Bộ xử lý riêng cho từng NPC (không gộp chung khi khác cấu hình/vai trò)
+	-- Giữ nguyên bộ xử lý riêng cho từng NPC
 	local function getNpcHandler(npcEntry)
 		local key = npcEntry.key
 		if manager.npcHandlers[key] then
@@ -369,32 +469,30 @@ return function(ctx)
 		end
 
 		local cfg = npcConfigMap[key] or npcConfigMap[npcEntry.name] or {}
-		local cooldownSec = tonumber(cfg.cooldownSec) or 45
-		local maxDistance = tonumber(cfg.maxDistance) or 18
+		local cooldownSec = tonumber(cfg.cooldownSec) or 60
+		local maxDistance = tonumber(cfg.maxDistance) or 20
 
 		local handler = {
 			checkQuest = function(entry, rec, now)
 				if not entry.instance or not entry.instance.Parent or not entry.part or not entry.part.Parent then
 					return false, "NPC không tồn tại"
 				end
-				if rec.completed then
+				if rec.completed and now < rec.cooldownUntil then
 					return false, "NPC đã hoàn thành"
 				end
 				if now < rec.cooldownUntil then
 					return false, "NPC đang chờ hồi"
 				end
-				local prompt = findPrompt(entry.instance, entry.part)
-				local click = findClickDetector(entry.instance, entry.part)
-				if not prompt and not click then
+				if not findPrompt(entry.instance, entry.part) and not findClickDetector(entry.instance, entry.part) then
 					return false, "NPC thiếu điểm tương tác"
 				end
 				return true, nil
 			end,
 
 			acceptQuest = function(root, entry, rec, token)
-				local okMove = moveToTarget(root, entry.part.CFrame * CFrame.new(0, 3, 4), token)
+				local okMove, moveErr = moveToTarget(root, entry.part.CFrame * CFrame.new(0, 3, 4), token, 5.0)
 				if not okMove then
-					return false, "Không tới được NPC"
+					return false, moveErr or "Không tới được NPC"
 				end
 				if (root.Position - entry.part.Position).Magnitude > maxDistance then
 					return false, "Ngoài tầm tương tác NPC"
@@ -409,31 +507,7 @@ return function(ctx)
 				end
 
 				task.wait(0.6)
-				local afterPrompt = findPrompt(entry.instance, entry.part)
-				local afterSig = getPromptSignature(afterPrompt)
-				if rec.lastSignature ~= "" and afterSig ~= rec.lastSignature then
-					rec.accepted = true
-				elseif afterPrompt == nil or not afterPrompt.Enabled then
-					rec.accepted = true
-				else
-					-- Khi chưa có tín hiệu quest riêng từ game, chỉ đánh dấu đã thử 1 lần có cooldown ngắn
-					rec.accepted = true
-				end
-				return true, nil
-			end,
-
-			verifyComplete = function(entry, rec, chimneys)
-				if #chimneys == 0 then
-					return false, "Không còn ống khói để kiểm tra"
-				end
-				for _, ch in ipairs(chimneys) do
-					local chRec = manager.chimneyStates[ch.key]
-					if not chRec or not chRec.completed then
-						return false, "Còn ống khói chưa hoàn thành"
-					end
-				end
-				rec.completed = true
-				rec.cooldownUntil = os.clock() + cooldownSec
+				rec.accepted = true
 				return true, nil
 			end,
 
@@ -448,7 +522,7 @@ return function(ctx)
 		return handler
 	end
 
-	-- Bộ xử lý riêng cho từng ống khói
+	-- Giữ nguyên bộ xử lý riêng cho từng ống khói + quản lý trạng thái chi tiết
 	local function getChimneyHandler(chEntry)
 		local key = chEntry.key
 		if manager.chimneyHandlers[key] then
@@ -456,19 +530,33 @@ return function(ctx)
 		end
 
 		local cfg = chimneyConfigMap[key] or chimneyConfigMap[chEntry.name] or {}
-		local reachRadius = tonumber(cfg.reachRadius) or 16
-		local cooldownSec = tonumber(cfg.cooldownSec) or 120
+		local reachRadius = tonumber(cfg.reachRadius) or 18
+		local completedCooldownSec = tonumber(cfg.completedCooldownSec) or 600
+		local unavailableCooldownSec = tonumber(cfg.unavailableCooldownSec) or 90
 
 		local handler = {
-			canUse = function(entry, rec, now)
+			canSelect = function(entry, rec, now)
 				if not entry.instance or not entry.instance.Parent or not entry.part or not entry.part.Parent then
-					return false, "Ống khói không tồn tại"
+					return false, "missing"
 				end
-				if rec.completed and now < rec.cooldownUntil then
-					return false, "Ống khói đã hoàn thành"
+				if rec.lastCycleId == manager.cycleId then
+					if rec.status == CHIMNEY_STATUS.COMPLETED or rec.status == CHIMNEY_STATUS.UNAVAILABLE then
+						return false, "cycle_locked"
+					end
 				end
-				if now < rec.cooldownUntil then
-					return false, "Ống khói đang hồi"
+				if rec.status == CHIMNEY_STATUS.COMPLETED and now < rec.cooldownUntil then
+					return false, "completed_cooldown"
+				end
+				if rec.status == CHIMNEY_STATUS.UNAVAILABLE and now < rec.retryAfter then
+					return false, "unavailable_cooldown"
+				end
+				if now < rec.retryAfter then
+					return false, "retry_cooldown"
+				end
+				local cKey = coordKey(entry.part.Position)
+				local blockedUntil = manager.failedMovePositions[cKey]
+				if blockedUntil and now < blockedUntil then
+					return false, "position_blocked"
 				end
 				return true, nil
 			end,
@@ -477,27 +565,32 @@ return function(ctx)
 				return entry.part.CFrame * CFrame.new(0, 7, 0)
 			end,
 
-			verifyDistance = function(root, entry)
+			verifyPosition = function(root, entry)
 				if not root or not root.Parent or not entry.part or not entry.part.Parent then
-					return false, "Mất mục tiêu khi kiểm tra khoảng cách"
+					return false, "Mất mục tiêu hoặc nhân vật"
 				end
 				local dist = (root.Position - entry.part.Position).Magnitude
 				if dist > reachRadius then
-					return false, string.format("Lệch vị trí (%.1f studs)", dist)
+					return false, string.format("Ngoài tầm (%.1f)", dist)
 				end
 				return true, nil
 			end,
 
 			execute = function(root, entry, rec, token)
-				local okDist, errDist = handler.verifyDistance(root, entry)
-				if not okDist then
-					return false, errDist
+				local okPos, posErr = handler.verifyPosition(root, entry)
+				if not okPos then
+					return false, posErr
 				end
 				if not manager.enabled or token ~= manager.token then
-					return false, "Đã hủy"
+					return false, "cancelled"
 				end
+
+				manager.lastUnavailableAt = 0
+				manager.lastUnavailableText = nil
+
 				local prompt = findPrompt(entry.instance, entry.part)
 				rec.lastSignature = getPromptSignature(prompt)
+
 				local okInteract, reason = triggerValidInteraction(entry)
 				if not okInteract then
 					return false, reason
@@ -505,31 +598,64 @@ return function(ctx)
 				return true, nil
 			end,
 
-			verify = function(root, entry, rec)
-				task.wait(0.8)
-				if not entry.instance or not entry.instance.Parent or not entry.part or not entry.part.Parent then
-					return false, "Ống khói biến mất sau tương tác"
+			verifyResult = function(root, entry, rec, execStartedAt)
+				local deadline = os.clock() + 2.2
+				while manager.enabled and os.clock() < deadline do
+					if manager.lastUnavailableAt >= execStartedAt then
+						return "UNAVAILABLE", manager.lastUnavailableText or "Giờ không có ai ở nhà, thử ống khói khác xem!"
+					end
+					if not entry.instance or not entry.instance.Parent or not entry.part or not entry.part.Parent then
+						return "COMPLETED", nil
+					end
+					local promptAfter = findPrompt(entry.instance, entry.part)
+					local sigAfter = getPromptSignature(promptAfter)
+					if rec.lastSignature ~= "" and sigAfter ~= rec.lastSignature then
+						return "COMPLETED", nil
+					end
+					if promptAfter ~= nil and not promptAfter.Enabled then
+						return "COMPLETED", nil
+					end
+					task.wait(0.25)
 				end
-				local promptAfter = findPrompt(entry.instance, entry.part)
-				local sigAfter = getPromptSignature(promptAfter)
-				local changed = (rec.lastSignature ~= "" and sigAfter ~= rec.lastSignature)
-				local disabled = (promptAfter ~= nil and not promptAfter.Enabled)
-				local inRange = root and ((root.Position - entry.part.Position).Magnitude <= (reachRadius + 10))
 
-				if changed or disabled or inRange then
-					rec.completed = true
-					rec.attempts = 0
-					rec.lastError = nil
-					rec.cooldownUntil = os.clock() + cooldownSec
-					return true, nil
+				-- Không nhận diện được tín hiệu hoàn tất rõ ràng -> không báo hoàn thành giả
+				if root and root.Parent and entry.part and entry.part.Parent then
+					return "NO_CONFIRM", "Không có phản hồi xác nhận hoàn thành"
 				end
-				return false, "Chưa xác nhận kết quả ống khói"
+				return "FAILED", "Mất mục tiêu khi xác minh"
 			end,
 
-			onError = function(rec, errMsg)
+			markCompleted = function(rec)
+				local now = os.clock()
+				rec.status = CHIMNEY_STATUS.COMPLETED
+				rec.completed = true
+				rec.lastCycleId = manager.cycleId
+				rec.attempts = 0
+				rec.lastError = nil
+				rec.cooldownUntil = now + completedCooldownSec
+				rec.retryAfter = now + completedCooldownSec
+			end,
+
+			markUnavailable = function(entry, rec, reason)
+				local now = os.clock()
+				rec.status = CHIMNEY_STATUS.UNAVAILABLE
+				rec.completed = false
+				rec.lastCycleId = manager.cycleId
 				rec.attempts += 1
-				rec.lastError = tostring(errMsg)
-				rec.cooldownUntil = os.clock() + math.min(60, 5 * rec.attempts)
+				rec.lastError = tostring(reason)
+				rec.retryAfter = now + math.min(300, unavailableCooldownSec * math.min(3, rec.attempts))
+			end,
+
+			markFailed = function(entry, rec, reason, blockPos)
+				local now = os.clock()
+				rec.status = CHIMNEY_STATUS.FAILED
+				rec.lastCycleId = manager.cycleId
+				rec.attempts += 1
+				rec.lastError = tostring(reason)
+				rec.retryAfter = now + math.min(180, 15 * rec.attempts)
+				if blockPos and entry.part and entry.part.Parent then
+					manager.failedMovePositions[coordKey(entry.part.Position)] = now + 45
+				end
 			end,
 		}
 
@@ -541,6 +667,7 @@ return function(ctx)
 		manager.enabled = false
 		manager.token += 1
 		manager.state = STATES.IDLE
+		manager.stateEnteredAt = os.clock()
 		manager.currentNpc = nil
 		manager.currentNpcHandler = nil
 		manager.currentChimney = nil
@@ -548,17 +675,44 @@ return function(ctx)
 		manager.lastError = nil
 		cancelMovement()
 		setNoclip(false)
+		clearUiWatchers()
 	end
 
-	local function enterRecovery(reason, nextState)
+	local function enterRecovery(reason, nextState, blockCurrentChimneyPos)
 		cancelMovement()
 		manager.lastError = tostring(reason or "Lỗi tạm thời")
-		manager.returnStateAfterRecovery = nextState or STATES.NEXT_CHIMNEY
-		manager.state = STATES.RECOVERY
+		manager.nextStateAfterRecovery = nextState or STATES.FIND_NEXT_CHIMNEY
+
+		if manager.currentChimney and manager.currentChimneyHandler then
+			local rec = getStateRecord(manager.chimneyStates, manager.currentChimney.key, true)
+			manager.currentChimneyHandler.markFailed(manager.currentChimney, rec, manager.lastError, blockCurrentChimneyPos)
+		end
+
+		transitionTo(STATES.RECOVERY)
 	end
 
-	local function runLoop(token)
-		manager.state = STATES.SCAN_NPC
+	local function selectNextAvailableChimney(now)
+		for _, entry in ipairs(manager.chimneys) do
+			local rec = getStateRecord(manager.chimneyStates, entry.key, true)
+			local handler = getChimneyHandler(entry)
+			local ok = handler.canSelect(entry, rec, now)
+			if ok then
+				rec.status = CHIMNEY_STATUS.SELECTED
+				rec.lastCycleId = manager.cycleId
+				manager.currentChimney = entry
+				manager.currentChimneyHandler = handler
+				return true
+			end
+		end
+		manager.currentChimney = nil
+		manager.currentChimneyHandler = nil
+		return false
+	end
+
+	local function runStateMachine(token)
+		manager.cycleId += 1
+		transitionTo(STATES.SCAN_NPC)
+		local execStartedAt = 0
 
 		while manager.enabled and token == manager.token and gui.Parent do
 			local hum, root = getCharacterParts()
@@ -570,195 +724,172 @@ return function(ctx)
 			end
 
 			local now = os.clock()
+			local stateElapsed = now - manager.stateEnteredAt
+
+			-- Bảo vệ treo trạng thái vô thời hạn
+			if stateElapsed > 25 and manager.state ~= STATES.WAIT_AND_RESCAN then
+				enterRecovery("Timeout trạng thái " .. manager.state, STATES.WAIT_AND_RESCAN, false)
+				continue
+			end
 
 			if manager.state == STATES.SCAN_NPC then
 				setStatus("SCAN_NPC")
 				manager.npcs = scanNpcs(root.Position)
-				manager.npcCursor = 1
-				manager.state = STATES.SCAN_CHIMNEY
+				transitionTo(STATES.SCAN_CHIMNEY)
 
 			elseif manager.state == STATES.SCAN_CHIMNEY then
 				setStatus("SCAN_CHIMNEY")
+				manager.cycleId += 1
 				manager.chimneys = scanChimneys(root.Position)
-				manager.chimneyCursor = 1
-				manager.state = STATES.SELECT_NPC
+				transitionTo(STATES.SELECT_CHIMNEY)
 
-			elseif manager.state == STATES.SELECT_NPC then
-				setStatus("SELECT_NPC")
-				local picked = nil
-				for i = manager.npcCursor, #manager.npcs do
-					local entry = manager.npcs[i]
-					local rec = getStateRecord(manager.npcStates, entry.key)
-					local handler = getNpcHandler(entry)
-					local ok = handler.checkQuest(entry, rec, now)
-					if ok then
-						picked = entry
-						manager.currentNpcHandler = handler
-						manager.npcCursor = i + 1
-						break
-					end
-				end
-
-				if not picked then
-					if #manager.chimneys > 0 then
-						-- Cho phép quét ống khói kể cả khi chưa lọc được NPC riêng
-						manager.currentNpc = nil
-						manager.currentNpcHandler = nil
-						manager.state = STATES.FIND_CHIMNEY
-					else
-						setStatus("SELECT_NPC (chờ NPC/ống khói)")
-						task.wait(2.0)
-						manager.state = STATES.SCAN_NPC
-					end
-				else
-					manager.currentNpc = picked
-					manager.state = STATES.CHECK_QUEST
-				end
-
-			elseif manager.state == STATES.CHECK_QUEST then
-				setStatus("CHECK_QUEST: " .. manager.currentNpc.name)
-				local rec = getStateRecord(manager.npcStates, manager.currentNpc.key)
-				local ok, reason = manager.currentNpcHandler.checkQuest(manager.currentNpc, rec, now)
-				if not ok then
-					rec.lastError = reason
-					manager.state = STATES.NEXT_NPC
-				elseif rec.accepted then
-					manager.state = STATES.FIND_CHIMNEY
-				else
-					manager.state = STATES.ACCEPT_QUEST
-				end
-
-			elseif manager.state == STATES.ACCEPT_QUEST then
-				setStatus("ACCEPT_QUEST: " .. manager.currentNpc.name)
-				local rec = getStateRecord(manager.npcStates, manager.currentNpc.key)
-				local ok, err = manager.currentNpcHandler.acceptQuest(root, manager.currentNpc, rec, token)
-				if not manager.enabled or token ~= manager.token then break end
-				if ok then
-					manager.state = STATES.FIND_CHIMNEY
-				else
-					manager.currentNpcHandler.onError(rec, err)
-					enterRecovery(err, STATES.NEXT_NPC)
-				end
-
-			elseif manager.state == STATES.FIND_CHIMNEY then
-				setStatus("FIND_CHIMNEY")
-				local pickedChimney = nil
-				for i = manager.chimneyCursor, #manager.chimneys do
-					local entry = manager.chimneys[i]
-					local rec = getStateRecord(manager.chimneyStates, entry.key)
-					local handler = getChimneyHandler(entry)
-					if handler.canUse(entry, rec, now) then
-						pickedChimney = entry
-						manager.currentChimneyHandler = handler
-						manager.chimneyCursor = i + 1
-						break
-					end
-				end
-
-				if not pickedChimney then
-					if manager.currentNpc and manager.currentNpcHandler then
-						local npcRec = getStateRecord(manager.npcStates, manager.currentNpc.key)
-						local allDone = manager.currentNpcHandler.verifyComplete(manager.currentNpc, npcRec, manager.chimneys)
-						if allDone then
-							manager.state = STATES.COMPLETE
-						else
-							manager.state = STATES.NEXT_NPC
+			elseif manager.state == STATES.SELECT_CHIMNEY then
+				setStatus("SELECT_CHIMNEY")
+				if selectNextAvailableChimney(now) then
+					-- Nếu có NPC chưa nhận quest trong chu kỳ thì nhận trước 1 lần
+					local npcTarget = nil
+					for _, npc in ipairs(manager.npcs) do
+						local nRec = getStateRecord(manager.npcStates, npc.key, false)
+						local nHandler = getNpcHandler(npc)
+						local okNpc = nHandler.checkQuest(npc, nRec, now)
+						if okNpc and not nRec.accepted then
+							npcTarget = npc
+							manager.currentNpc = npc
+							manager.currentNpcHandler = nHandler
+							break
 						end
-					else
-						setStatus("FIND_CHIMNEY (hết ống khói khả dụng)")
-						task.wait(2.0)
-						manager.state = STATES.SCAN_CHIMNEY
 					end
+
+					if npcTarget then
+						local nRec = getStateRecord(manager.npcStates, npcTarget.key, false)
+						local okQuest, qErr = manager.currentNpcHandler.acceptQuest(root, npcTarget, nRec, token)
+						if not manager.enabled or token ~= manager.token then break end
+						if not okQuest then
+							manager.currentNpcHandler.onError(nRec, qErr)
+						end
+					end
+
+					transitionTo(STATES.MOVE_TO_CHIMNEY)
 				else
-					manager.currentChimney = pickedChimney
-					manager.state = STATES.MOVE_TO_CHIMNEY
+					transitionTo(STATES.WAIT_AND_RESCAN)
 				end
 
 			elseif manager.state == STATES.MOVE_TO_CHIMNEY then
+				if not manager.currentChimney or not manager.currentChimneyHandler then
+					transitionTo(STATES.FIND_NEXT_CHIMNEY)
+					continue
+				end
+				local rec = getStateRecord(manager.chimneyStates, manager.currentChimney.key, true)
+				rec.status = CHIMNEY_STATUS.MOVING
 				setStatus("MOVE_TO_CHIMNEY: " .. manager.currentChimney.name)
+
 				local goal = manager.currentChimneyHandler.getApproachCFrame(manager.currentChimney)
-				local okMove = moveToTarget(root, goal, token)
+				local okMove, moveErr = moveToTarget(root, goal, token, 5.0)
 				if not manager.enabled or token ~= manager.token then break end
+
 				if okMove then
-					manager.state = STATES.CHECK_DISTANCE
+					transitionTo(STATES.VERIFY_POSITION)
 				else
-					enterRecovery("Di chuyển tới ống khói bị gián đoạn", STATES.NEXT_CHIMNEY)
+					enterRecovery(moveErr or "Di chuyển thất bại", STATES.FIND_NEXT_CHIMNEY, true)
 				end
 
-			elseif manager.state == STATES.CHECK_DISTANCE then
-				setStatus("CHECK_DISTANCE: " .. manager.currentChimney.name)
-				local okDist, errDist = manager.currentChimneyHandler.verifyDistance(root, manager.currentChimney)
-				if okDist then
-					manager.state = STATES.EXECUTE
+			elseif manager.state == STATES.VERIFY_POSITION then
+				if not manager.currentChimney or not manager.currentChimneyHandler then
+					transitionTo(STATES.FIND_NEXT_CHIMNEY)
+					continue
+				end
+				setStatus("VERIFY_POSITION: " .. manager.currentChimney.name)
+				local okPos, posErr = manager.currentChimneyHandler.verifyPosition(root, manager.currentChimney)
+				if okPos then
+					transitionTo(STATES.EXECUTE_QUEST)
 				else
-					enterRecovery(errDist, STATES.NEXT_CHIMNEY)
+					enterRecovery(posErr, STATES.FIND_NEXT_CHIMNEY, true)
 				end
 
-			elseif manager.state == STATES.EXECUTE then
-				setStatus("EXECUTE: " .. manager.currentChimney.name)
-				local rec = getStateRecord(manager.chimneyStates, manager.currentChimney.key)
-				local okExec, errExec = manager.currentChimneyHandler.execute(root, manager.currentChimney, rec, token)
+			elseif manager.state == STATES.EXECUTE_QUEST then
+				if not manager.currentChimney or not manager.currentChimneyHandler then
+					transitionTo(STATES.FIND_NEXT_CHIMNEY)
+					continue
+				end
+				local rec = getStateRecord(manager.chimneyStates, manager.currentChimney.key, true)
+				rec.status = CHIMNEY_STATUS.EXECUTING
+				execStartedAt = os.clock()
+				setStatus("EXECUTE_QUEST: " .. manager.currentChimney.name)
+
+				local okExec, execErr = manager.currentChimneyHandler.execute(root, manager.currentChimney, rec, token)
 				if not manager.enabled or token ~= manager.token then break end
+
 				if okExec then
-					manager.state = STATES.VERIFY
+					transitionTo(STATES.VERIFY_RESULT)
+				elseif matchesUnavailablePhrase(execErr) then
+					transitionTo(STATES.SKIP_UNAVAILABLE)
 				else
-					manager.currentChimneyHandler.onError(rec, errExec)
-					enterRecovery(errExec, STATES.NEXT_CHIMNEY)
+					enterRecovery(execErr or "Tương tác thất bại", STATES.FIND_NEXT_CHIMNEY, false)
 				end
 
-			elseif manager.state == STATES.VERIFY then
-				setStatus("VERIFY: " .. manager.currentChimney.name)
-				local rec = getStateRecord(manager.chimneyStates, manager.currentChimney.key)
-				local okVer, errVer = manager.currentChimneyHandler.verify(root, manager.currentChimney, rec)
-				if okVer then
-					manager.state = STATES.NEXT_CHIMNEY
+			elseif manager.state == STATES.VERIFY_RESULT then
+				if not manager.currentChimney or not manager.currentChimneyHandler then
+					transitionTo(STATES.FIND_NEXT_CHIMNEY)
+					continue
+				end
+				setStatus("VERIFY_RESULT: " .. manager.currentChimney.name)
+				local rec = getStateRecord(manager.chimneyStates, manager.currentChimney.key, true)
+				local outcome, detail = manager.currentChimneyHandler.verifyResult(root, manager.currentChimney, rec, execStartedAt)
+				if not manager.enabled or token ~= manager.token then break end
+
+				if outcome == "COMPLETED" then
+					transitionTo(STATES.COMPLETE)
+				elseif outcome == "UNAVAILABLE" then
+					manager.lastError = detail
+					transitionTo(STATES.SKIP_UNAVAILABLE)
 				else
-					manager.currentChimneyHandler.onError(rec, errVer)
-					enterRecovery(errVer, STATES.NEXT_CHIMNEY)
+					enterRecovery(detail or "Chưa xác nhận kết quả", STATES.FIND_NEXT_CHIMNEY, false)
 				end
 
-			elseif manager.state == STATES.NEXT_CHIMNEY then
-				setStatus("NEXT_CHIMNEY")
+			elseif manager.state == STATES.SKIP_UNAVAILABLE then
+				if manager.currentChimney and manager.currentChimneyHandler then
+					local rec = getStateRecord(manager.chimneyStates, manager.currentChimney.key, true)
+					manager.currentChimneyHandler.markUnavailable(manager.currentChimney, rec, manager.lastError or "Không có ai ở nhà")
+					setStatus("SKIP_UNAVAILABLE: " .. manager.currentChimney.name)
+				end
 				manager.currentChimney = nil
 				manager.currentChimneyHandler = nil
-				if manager.chimneyCursor <= #manager.chimneys then
-					manager.state = STATES.FIND_CHIMNEY
-				elseif manager.currentNpc and manager.currentNpcHandler then
-					local npcRec = getStateRecord(manager.npcStates, manager.currentNpc.key)
-					if manager.currentNpcHandler.verifyComplete(manager.currentNpc, npcRec, manager.chimneys) then
-						manager.state = STATES.COMPLETE
-					else
-						manager.state = STATES.NEXT_NPC
-					end
-				else
-					manager.state = STATES.SCAN_CHIMNEY
-				end
-				task.wait(0.4)
+				task.wait(0.35)
+				transitionTo(STATES.FIND_NEXT_CHIMNEY)
 
-			elseif manager.state == STATES.NEXT_NPC then
-				setStatus("NEXT_NPC")
-				manager.currentNpc = nil
-				manager.currentNpcHandler = nil
+			elseif manager.state == STATES.FIND_NEXT_CHIMNEY then
+				setStatus("FIND_NEXT_CHIMNEY")
 				manager.currentChimney = nil
 				manager.currentChimneyHandler = nil
-				if manager.npcCursor <= #manager.npcs then
-					manager.state = STATES.SELECT_NPC
+				if selectNextAvailableChimney(os.clock()) then
+					transitionTo(STATES.MOVE_TO_CHIMNEY)
 				else
-					manager.state = STATES.SCAN_NPC
+					transitionTo(STATES.WAIT_AND_RESCAN)
 				end
-				task.wait(0.5)
+				task.wait(0.3)
 
 			elseif manager.state == STATES.COMPLETE then
-				setStatus("COMPLETE" .. (manager.currentNpc and (": " .. manager.currentNpc.name) or ""))
-				manager.state = STATES.NEXT_NPC
-				task.wait(0.6)
+				if manager.currentChimney and manager.currentChimneyHandler then
+					local rec = getStateRecord(manager.chimneyStates, manager.currentChimney.key, true)
+					manager.currentChimneyHandler.markCompleted(rec)
+					setStatus("COMPLETE: " .. manager.currentChimney.name)
+				end
+				manager.currentChimney = nil
+				manager.currentChimneyHandler = nil
+				task.wait(0.4)
+				transitionTo(STATES.FIND_NEXT_CHIMNEY)
 
 			elseif manager.state == STATES.RECOVERY then
 				setStatus("RECOVERY (" .. tostring(manager.lastError or "lỗi") .. ")")
 				manager.currentChimney = nil
 				manager.currentChimneyHandler = nil
-				task.wait(1.2)
-				manager.state = manager.returnStateAfterRecovery or STATES.SCAN_NPC
+				task.wait(1.0)
+				transitionTo(manager.nextStateAfterRecovery or STATES.FIND_NEXT_CHIMNEY)
+
+			elseif manager.state == STATES.WAIT_AND_RESCAN then
+				setStatus("WAIT_AND_RESCAN (chờ mục tiêu khả dụng)")
+				task.wait(3.0)
+				transitionTo(STATES.SCAN_CHIMNEY)
 			end
 		end
 
@@ -775,10 +906,13 @@ return function(ctx)
 		end
 
 		manager.enabled = true
-		local token = manager.token
+		manager.lastUnavailableAt = 0
+		manager.lastUnavailableText = nil
+		table.clear(manager.failedMovePositions)
 		setNoclip(true)
+		attachUnavailableWatcher()
 		task.spawn(function()
-			runLoop(token)
+			runStateMachine(manager.token)
 		end)
 	end)
 
