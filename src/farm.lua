@@ -1,0 +1,693 @@
+return function(ctx)
+	local Players = game:GetService("Players")
+	local RunService = game:GetService("RunService")
+	local UserInputService = game:GetService("UserInputService")
+	local RS = game:GetService("ReplicatedStorage")
+	local TeleportService = game:GetService("TeleportService")
+	local VirtualUser = game:GetService("VirtualUser")
+
+	local player = ctx.player
+	local gui = ctx.gui
+	local Theme = ctx.Theme
+	local Hooks = ctx.Hooks
+	local MODE_LABEL = ctx.MODE_LABEL
+	local ui = ctx.ui
+	local farmPage = ctx.pages["Farm"]
+	local VERIFY_MODE = ctx.VERIFY_MODE == true
+
+	local SPEED, HEIGHT = 300, 16
+	local ATTACK_DELAY = 0.08
+	local BRING_RADIUS = 150
+	local LOCK_DRIFT = 4
+	local DONE_DEBOUNCE = 0.6
+	local START_COOLDOWN = 1.8
+	local START_TIMEOUT = 8
+	local BLIND_TIMEOUT = 150
+	local SPOT_DWELL = 4
+	local BV_NAME = "OTF_LockBV"
+	local COUNTER = "%((%d+)%s*/%s*(%d+)%)"
+	local CURSED_SHIP_DOOR = Vector3.new(-6500.5, 83.2, -125.1)
+
+	local ZONE = {
+		Bone = { Spot = nil, Default = CFrame.new(-9515, 142, 6078), Radius = 250, Names = { "Reborn Skeleton", "Living Zombie", "Demonic Soul", "Posessed Mummy" }, MapHints = { "Haunted" } },
+		Cake = { Spot = nil, Default = CFrame.new(-2099, 70, -12142), Radius = 250, Names = { "Cookie Crafter", "Cake Guard", "Baking Staff", "Head Baker" }, MapHints = { "Cake" } },
+	}
+	local BLACKBEARD = { Names = { "Darkbeard", "Blackbeard" }, Spot = CFrame.new(3779.6, 22.7, -3501.6) }
+	local SUMMON = { Args = { "CakePrinceSpawner" }, Cooldown = 10, Timeout = 15, Bosses = { "Cake Prince", "Dough King", "Katakuri" } }
+	local HAKI = { Args = { "Buso" }, Marker = "HasBuso", Key = Enum.KeyCode.J, Cooldown = 5 }
+	local WEAPON = {
+		Order = { "Melee", "Sword", "Fruit", "Gun" },
+		Tips = { Melee = { "Melee" }, Sword = { "Sword" }, Fruit = { "Blox Fruit", "Demon Fruit" }, Gun = { "Gun" } },
+	}
+	local RACE = {
+		Poll = 4, V2 = "Alchemist", V3 = "Wenlocktoad",
+		V2Npc = { "Alchemist" }, V3Npc = { "arowe", "Arowe", "Wenlocktoad" },
+		Get = {
+			Ghoul = { { "Ectoplasm", "BuyCheck", 4 }, { "Ectoplasm", "Change", 4 } },
+			Cyborg = { { "CyborgTrainer", "Buy" } },
+		},
+		Bosses = { "Jeremy", "Diamond", "Fajita" },
+		FlowerMob = { "Swan Pirate" },
+		Manual = {
+			Mink = "gom 30 rương (làm tay)", Fishman = "giết Sea Beast (làm tay)",
+			Skypiea = "hạ người chơi tộc Sky (làm tay)", Ghoul = "hạ 5 người chơi (làm tay)",
+			Cyborg = "đưa 1 Blox Fruit cho NPC (làm tay)",
+		},
+	}
+	local MATERIAL_MAP = {
+		none = { Mobs = {}, Spot = nil },
+		Ectoplasm = { Mobs = { "Ship Deckhand", "Ship Engineer", "Ship Steward", "Ship Officer" }, Spot = Vector3.new(923.21, 126.98, 32852.83) },
+		["Scrap Metal"] = { Mobs = { "Brute", "Pirate", "Factory Staff" }, Spot = nil },
+		Leather = { Mobs = { "Pirate", "Galley Pirate", "Forest Pirate" }, Spot = nil },
+		["Angel Wings"] = { Mobs = { "God's Guard", "Royal Squad" }, Spot = nil },
+		["Magma Ore"] = { Mobs = { "Military Soldier", "Magma Ninja" }, Spot = nil },
+		["Mystic Droplet"] = { Mobs = { "Water Fighter", "Sea Soldier" }, Spot = Vector3.new(-3261.5, 291.3, -10596.4) },
+		["Conjured Cocoa"] = { Mobs = { "Chocolate Bar Battler", "Sweet Thief" }, Spot = CFrame.new(-2099, 70, -12142).Position },
+		["Dragon Scale"] = { Mobs = { "Dragon Crew Warrior", "Dragon Crew Archer" }, Spot = nil },
+		Gunpowder = { Mobs = { "Pistol Billionaire" }, Spot = nil },
+		["Fish Tail"] = { Mobs = { "Fishman Raider", "Fishman Captain" }, Spot = nil },
+		["Mini Tusk"] = { Mobs = { "Mythological Pirate" }, Spot = nil },
+	}
+
+	local activeMode, modeToken = nil, 0
+	ctx.getActiveMode = function() return activeMode end
+	ctx.getModeToken = function() return modeToken end
+
+	local V = {
+		weapon = "Melee", gom = "-", raceCache = {}, raceAt = {}, summonAt = -math.huge, busy = nil, spotSource = "-",
+		healthPercent = 30, swordMasteryTarget = 600, selectedMaterial = "none", obsHop = false,
+		SHIP_DOOR = Vector3.new(923.21, 126.98, 32852.83),
+		SHIP_ENTER_CF = CFrame.new(-6500.5, 87.2, -125.1),
+		GHOUL_ECTO_NEED = 100, raidAura = false, AURA_RANGE = 300, AURA_HEIGHT = 48,
+		SAFE_TEXTS = { "safe zone", "safezone", "vùng an toàn", "VÙNG AN TOÀN", "khu vực an toàn" },
+		SAFE_LEFT = { "left", "leaving", "exit", "rời", "thoát" },
+		safe = false, safeAt = 0, safeIgnoreUntil = 0, escape = nil,
+		BOAT = "PirateBrigade",
+		BOATS = { "PirateGrandBrigade", "PirateBrigade", "PirateSloop", "Dinghy" },
+		DOCK = { [2] = CFrame.new(-390, 73, 298), [3] = CFrame.new(-290, 44, 5580) },
+		KEYS = { Melee = { "Z", "X", "C" }, Fruit = { "Z", "X", "C", "V" }, Gun = { "Z", "X" } },
+		boatParts = {}, auxToken = { RandomBone = 0, Summon = 0 }, reply = {}, same = 0,
+	}
+	ctx.V = V
+
+	function V.dry() return VERIFY_MODE and (activeMode == "Bone" or activeMode == "Cake") end
+
+	local FORGOTTEN_NPC = Vector3.new(-3054.4, 236.9, -10142.8)
+	local FORGOTTEN_SPOT = Vector3.new(-3261.5, 291.3, -10596.4)
+	local SeaIds = {
+		[2753915549] = 1, [85211729168715] = 1,
+		[4442272183] = 2, [79091703265657] = 2,
+		[7449423635] = 3, [100117331123089] = 3,
+	}
+	local MobAlias = { ["Water Fighter"] = { "Võ Sĩ Thủy Quyền", "Võ Sĩ Thuỷ Quyền", "Thủy Quyền", "Thuỷ Quyền" } }
+	local function entry(level, questName, index, mob, npcPos, mobPos)
+		return { Level = level, QuestName = questName, LevelQuest = index, MobName = mob, CFrameQuest = CFrame.new(npcPos), CFrameMob = mobPos and CFrame.new(mobPos) }
+	end
+	local QuestData = {
+		[1] = {
+			entry(625, "FountainQuest", 1, "Galley Pirate", Vector3.new(5259.8, 37.4, 4050), Vector3.new(5551, 78.9, 3930.4)),
+			entry(650, "FountainQuest", 2, "Galley Captain", Vector3.new(5259.8, 37.4, 4050), Vector3.new(5556.1, 113.5, 4819.1)),
+		},
+		[2] = {
+			entry(1425, "ForgottenQuest", 1, "Sea Soldier", FORGOTTEN_NPC, Vector3.new(-3032.2, 70, -9779.6)),
+			entry(1450, "ForgottenQuest", 2, "Water Fighter", FORGOTTEN_NPC, FORGOTTEN_SPOT),
+		},
+		[3] = {
+			entry(2525, "TikiQuest2", 2, "Isle Champion", Vector3.new(-16541, 54.8, 1051.5)),
+			entry(2575, "TikiQuest3", 2, "Skull Slayer", Vector3.new(-16665.2, 104.6, 1579.7)),
+		},
+	}
+	local SkipQuest = { BartiloQuest = true, CitizenQuest = true }
+
+	local activeTween, tweenGoal, noclipConn, beatConn
+	local anchorCFrame, anchorMob, anchorPos, extraMob, spotPos
+	local changed, mobState = {}, {}
+	local lastDist, lastCheck, fallbackUntil, lastStep, progressGoal = nil, 0, 0, 0, nil
+	local currentQuest, activeKey, hiddenSince, pendingSince
+	local lastStart, acceptedAt, kills = 0, 0, 0
+	local startOk, questActive, guiWorks = false, false, false
+	local questSrc, lastErr, stateName = "-", "-", "Idle"
+	local scanAt, scanText = 0, nil
+	local spotList, spotAt, spotIndex, spotSince = {}, 0, 1, nil
+	local lastAttackAt, lastEquipAt = 0, 0
+
+	local function setStatus(state, info)
+		stateName = state
+		local text = state .. (info and (": " .. info) or "")
+		if V.dry() then text = "[VERIFY] " .. text end
+		if text == ui.getFarmStatus() then return end
+		ui.setFarmStatus(text)
+		if (activeMode == "Race" or activeMode == "GetRace") and V.raceLabel then V.raceLabel.Text = text end
+		if activeMode == "Raid" and V.raidLabel then V.raidLabel.Text = text end
+		ui.refreshActive()
+	end
+
+	local function cleanName(n) return (n:gsub("%s*%[.-%]", ""):gsub("%s+$", "")) end
+	local function isBossName(rawName) return rawName:find("Boss%]") ~= nil end
+	function V.isBoss(rawName)
+		local low = string.lower(rawName)
+		for _, boss in ipairs(SUMMON.Bosses) do if string.find(low, string.lower(boss), 1, true) then return true end end
+		for _, boss in ipairs(BLACKBEARD.Names) do if string.find(low, string.lower(boss), 1, true) then return true end end
+		return isBossName(rawName)
+	end
+	local function namesFor(mob)
+		local names = { mob }
+		for _, alias in ipairs(MobAlias[mob] or {}) do table.insert(names, alias) end
+		return names
+	end
+	local function nameIn(rawName, targetNames)
+		local name = string.lower(cleanName(rawName))
+		for _, target in ipairs(targetNames) do if string.find(name, string.lower(target), 1, true) then return true end end
+		return false
+	end
+	local function isTarget(rawName, targetNames) return not isBossName(rawName) and nameIn(rawName, targetNames) end
+
+	local Guide, Quests
+	task.spawn(function()
+		pcall(function() Guide = require(RS:FindFirstChild("GuideModule")) end)
+		pcall(function() Quests = require(RS:FindFirstChild("Quests")) end)
+	end)
+
+	local function getSea()
+		return SeaIds[game.PlaceId] or tonumber(tostring(workspace:GetAttribute("MAP")):match("Sea(%d)"))
+	end
+	local function getParts()
+		local char = player.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if hum and root and hum.Health > 0 then return char, hum, root end
+	end
+	local function shown(obj, pg)
+		local node = obj
+		while node and node ~= pg do
+			if node:IsA("GuiObject") and not node.Visible then return false end
+			if node:IsA("ScreenGui") and not node.Enabled then return false end
+			node = node.Parent
+		end
+		return true
+	end
+	local function counterDone(text)
+		local done, need = text:match(COUNTER)
+		return done ~= nil and tonumber(done) >= tonumber(need)
+	end
+	local function alive(m)
+		if not (m and m.Parent) then return false end
+		local hum = m:FindFirstChildOfClass("Humanoid")
+		return hum ~= nil and hum.Health > 0 and m:FindFirstChild("HumanoidRootPart") ~= nil
+	end
+	local function findMob(accept, from, radius, exclude)
+		local folder = workspace:FindFirstChild("Enemies")
+		local best, bestDist = nil, radius
+		for _, m in ipairs(folder and folder:GetChildren() or {}) do
+			if m ~= exclude and alive(m) and accept(m) then
+				local d = (m.HumanoidRootPart.Position - from).Magnitude
+				if d < bestDist then best, bestDist = m, d end
+			end
+		end
+		return best
+	end
+	function V.countMobs(accept)
+		local folder = workspace:FindFirstChild("Enemies")
+		local count = 0
+		for _, m in ipairs(folder and folder:GetChildren() or {}) do
+			if alive(m) and accept(m) then count += 1 end
+		end
+		return count
+	end
+	local function findSpots(names)
+		local spots = {}
+		local origin = workspace:FindFirstChild("_WorldOrigin")
+		local spawns = origin and origin:FindFirstChild("EnemySpawns")
+		for _, s in ipairs(spawns and spawns:GetChildren() or {}) do
+			if s:IsA("PVInstance") and isTarget(s.Name, names) then table.insert(spots, s:GetPivot().Position) end
+		end
+		if #spots == 0 then
+			for _, m in ipairs(RS:GetChildren()) do
+				if m:IsA("Model") and isTarget(m.Name, names) and m:FindFirstChild("HumanoidRootPart") then
+					table.insert(spots, m.HumanoidRootPart.Position)
+				end
+			end
+		end
+		return spots
+	end
+
+	local function isKind(t, kind) return t:IsA("Tool") and table.find(WEAPON.Tips[kind], t.ToolTip) ~= nil end
+	local function findToolByKind(kind)
+		local char, pack = player.Character, player:FindFirstChild("Backpack")
+		for _, holder in ipairs({ char, pack }) do
+			for _, t in ipairs(holder and holder:GetChildren() or {}) do
+				if isKind(t, kind) then return t end
+			end
+		end
+	end
+	local function equipSpecificTool(tool)
+		local char, hum = getParts()
+		if not char or not tool or not tool.Parent then return nil end
+		if tool.Parent ~= char and os.clock() - lastEquipAt >= 0.45 then
+			lastEquipAt = os.clock()
+			pcall(function() hum:EquipTool(tool) end)
+		end
+		return tool
+	end
+	local function equipWeapon(force)
+		local char, hum = getParts()
+		if not char then return nil end
+		local pack = player:FindFirstChild("Backpack")
+		local function search(kind)
+			for _, holder in ipairs({ char, pack }) do
+				for _, t in ipairs(holder and holder:GetChildren() or {}) do
+					if isKind(t, kind) then return t end
+				end
+			end
+		end
+		local kind = V.override or V.weapon
+		local tool = search(kind) or search("Melee")
+		if tool and tool.Parent ~= char and (force or os.clock() - lastEquipAt >= 0.45) then
+			lastEquipAt = os.clock()
+			pcall(function() hum:EquipTool(tool) end)
+		end
+		return tool, kind
+	end
+
+	local function releaseMob(mob)
+		local saved = mobState[mob]
+		if not saved then return end
+		pcall(function()
+			local hrp, hum = mob:FindFirstChild("HumanoidRootPart"), mob:FindFirstChildOfClass("Humanoid")
+			local bp = hrp and hrp:FindFirstChild("OTF_Pull")
+			if bp then bp:Destroy() end
+			if hum and hum.Health > 0 then
+				hum.WalkSpeed, hum.JumpPower = saved.speed, saved.jump
+				if hrp then hrp.CanCollide = saved.collide end
+			end
+		end)
+		mobState[mob] = nil
+	end
+	local function releaseMobs()
+		for mob in pairs(mobState) do releaseMob(mob) end
+		table.clear(mobState)
+		V.gom = "-"
+	end
+	local function pull(mob, pos)
+		if not alive(mob) or V.isBoss(mob.Name) then return nil end
+		local state
+		pcall(function()
+			local hrp, hum = mob.HumanoidRootPart, mob.Humanoid
+			if not mobState[mob] then mobState[mob] = { speed = hum.WalkSpeed, jump = hum.JumpPower, collide = hrp.CanCollide } end
+			if sethiddenproperty then pcall(sethiddenproperty, hrp, "NetworkOwnership", player) end
+			for _, c in ipairs(hrp:GetChildren()) do if c:IsA("BodyVelocity") or c:IsA("BodyGyro") then c:Destroy() end end
+			hrp.Anchored = false
+			hum.WalkSpeed, hum.JumpPower, hrp.CanCollide = 0, 0, false
+			local bp = hrp:FindFirstChild("OTF_Pull") or ui.make("BodyPosition", { Name = "OTF_Pull", MaxForce = Vector3.new(1e5, 1e5, 1e5), P = 2e4, D = 1e3 }, hrp)
+			bp.Position, hrp.CFrame, hrp.AssemblyLinearVelocity = pos, CFrame.new(pos), Vector3.zero
+			state = (not isnetworkowner or isnetworkowner(hrp)) and "held" or "local-only"
+		end)
+		return state
+	end
+	local function clearForces(root)
+		for _, c in ipairs(root:GetChildren()) do if c.Name:sub(1, 4) == "OTF_" then c:Destroy() end end
+	end
+	function V.stopAura(root)
+		V.raidAura, V.holdPos, V.holdNum, V.holdIsland, V.holdCenter = false, nil, nil, nil, nil
+		V.auraHp, V.auraHpAt, V.auraSeenAt, V.raidAnchor, anchorCFrame = nil, nil, nil, nil, nil
+		if root then clearForces(root) end
+	end
+	local function onHeartbeat()
+		if not anchorCFrame then return end
+		pcall(function()
+			local _, _, root = getParts()
+			if not root then return end
+			if (root.Position - anchorCFrame.Position).Magnitude > 450 then anchorCFrame = nil clearForces(root) return end
+			local bv = root:FindFirstChild(BV_NAME) or ui.make("BodyVelocity", { Name = BV_NAME }, root)
+			bv.Velocity, bv.MaxForce = Vector3.zero, Vector3.new(1e5, 1e5, 1e5)
+			root.AssemblyLinearVelocity, root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+			if (root.Position - anchorCFrame.Position).Magnitude > LOCK_DRIFT or root.CFrame.LookVector:Dot(anchorCFrame.LookVector) < 0.85 or root.CFrame.UpVector.Y < 0.9 then
+				root.CFrame = anchorCFrame
+			end
+			if anchorPos and not V.dry() then
+				pull(anchorMob, anchorPos)
+				V.gom = pull(extraMob, anchorPos + Vector3.new(4, 0, 0)) or "none"
+			end
+		end)
+	end
+
+	function V.click(tool)
+		pcall(function() tool:Activate() end)
+		pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton1(Vector2.new()) end)
+	end
+	function V.sendHits(part, others)
+		pcall(function()
+			local net = RS.Modules.Net
+			net["RE/RegisterAttack"]:FireServer(ATTACK_DELAY)
+			local okEnv, send = pcall(function() return getrenv()._G.SendHitsToServer end)
+			if okEnv and type(send) == "function" then send(part, others) else net["RE/RegisterHit"]:FireServer(part, others) end
+		end)
+	end
+	local function fastAttack()
+		if not activeMode or V.dry() or os.clock() - lastAttackAt < ATTACK_DELAY then return end
+		local _, _, root = getParts()
+		if not root or not anchorCFrame or not alive(anchorMob) or (anchorMob.HumanoidRootPart.Position - root.Position).Magnitude > 65 then return end
+		local tool, kind = equipWeapon(false)
+		if not tool then return end
+		lastAttackAt = os.clock()
+		V.click(tool)
+		if kind ~= "Melee" and kind ~= "Sword" then return end
+		local others = {}
+		if alive(extraMob) then table.insert(others, { extraMob, extraMob.HumanoidRootPart }) end
+		V.sendHits(anchorMob:FindFirstChild("Head") or anchorMob.HumanoidRootPart, others)
+	end
+
+	local function cancelTween() if activeTween then activeTween:Cancel() end activeTween, tweenGoal = nil, nil end
+	local function resetMove() cancelTween() lastDist, progressGoal, fallbackUntil = nil, nil, 0 end
+	local function moveTo(root, goal)
+		local now = os.clock()
+		local dt = math.min(now - lastStep, 0.2); lastStep = now
+		local dist = (root.Position - goal.Position).Magnitude
+		root.AssemblyLinearVelocity = Vector3.zero
+		if not progressGoal or (progressGoal - goal.Position).Magnitude > 40 then lastDist, fallbackUntil, progressGoal = nil, 0, goal.Position end
+		if dist <= 18 then cancelTween() root.CFrame, lastDist = goal, nil return true end
+		if not lastDist then lastDist, lastCheck = dist, now
+		elseif now - lastCheck > 1.5 then
+			if lastDist - dist < 20 then fallbackUntil = now + 4 end
+			lastDist, lastCheck = dist, now
+		end
+		if now < fallbackUntil then cancelTween() root.CFrame = root.CFrame:Lerp(goal, math.min(1, 150 * dt / dist)) return false end
+		if not activeTween or activeTween.PlaybackState ~= Enum.PlaybackState.Playing or (tweenGoal.Position - goal.Position).Magnitude > 12 then
+			cancelTween()
+			activeTween = ui.tween(root, dist / SPEED, { CFrame = goal }, Enum.EasingStyle.Linear)
+			tweenGoal = goal
+		end
+		return false
+	end
+	local function hover(root, goal)
+		if anchorCFrame and (anchorCFrame.Position - goal.Position).Magnitude <= 12 then cancelTween() anchorCFrame = goal return true end
+		if anchorCFrame then anchorCFrame = nil clearForces(root) end
+		if moveTo(root, goal) then anchorCFrame = goal end
+		return anchorCFrame ~= nil
+	end
+	local function resetCombat() anchorCFrame, spotPos, spotSince, anchorMob, anchorPos, extraMob = nil, nil, nil, nil, nil, nil releaseMobs() end
+	local function leaveCombat() if anchorMob or extraMob then resetCombat() end end
+
+	function V.inSafeZone()
+		local now = os.clock()
+		if now < V.safeIgnoreUntil then return false end
+		if now - V.safeAt < 0.5 then return V.safe end
+		V.safeAt, V.safe = now, false
+		local pg = player:FindFirstChild("PlayerGui")
+		for _, o in ipairs(pg and pg:GetDescendants() or {}) do
+			if o:IsA("TextLabel") and not o:IsDescendantOf(gui) and o.TextTransparency < 0.9 and shown(o, pg) then
+				local low = string.lower(o.Text)
+				if (low:find("safe zone", 1, true) or low:find("vùng an toàn", 1, true)) and not low:find("exit", 1, true) then
+					V.safe = true break
+				end
+			end
+		end
+		return V.safe
+	end
+	function V.escapeSafe(root, dest)
+		if not V.inSafeZone() then V.escape = nil return false end
+		local now = os.clock()
+		V.escape = V.escape or { since = now, turnAt = now, turn = 0, origin = root.Position }
+		local e = V.escape
+		if now - e.since > 24 then V.escape, V.safeIgnoreUntil = nil, now + 60 return false end
+		if now - e.turnAt > 6 then e.turn += 1 e.turnAt = now end
+		local goal = (e.turn == 0 and dest) and (dest + Vector3.new(0, 60, 0)) or (e.origin + Vector3.new(math.cos(e.turn * math.pi / 2) * 350, 80, math.sin(e.turn * math.pi / 2) * 350))
+		leaveCombat()
+		hover(root, CFrame.new(goal))
+		setStatus("SafeZone", "đang bay ra ngoài")
+		return true
+	end
+
+	local function engage(root, accept, spots, label)
+		if extraMob and not alive(extraMob) then kills += 1 releaseMob(extraMob) extraMob = nil end
+		if anchorMob and not alive(anchorMob) then kills += 1 anchorMob, anchorPos = nil, nil end
+		local seen = anchorMob or findMob(accept, root.Position, math.huge)
+		local dest = seen and seen.HumanoidRootPart.Position or (#spots > 0 and spots[(spotIndex - 1) % #spots + 1]) or nil
+		if V.escapeSafe(root, dest) then return end
+		if not anchorMob then
+			if extraMob then anchorMob, extraMob = extraMob, nil else anchorMob = findMob(accept, root.Position, math.huge) end
+			anchorPos = anchorMob and anchorMob.HumanoidRootPart.Position
+		end
+		if not anchorMob then
+			if #spots == 0 then spotPos = nil setStatus("NoSpot", label) return end
+			spotPos = spots[(spotIndex - 1) % #spots + 1]
+			local there = hover(root, CFrame.new(spotPos + Vector3.new(0, 30, 0)))
+			if there then spotSince = spotSince or os.clock() if os.clock() - spotSince > SPOT_DWELL then spotIndex += 1 spotSince = nil end else spotSince = nil end
+			setStatus(there and "WaitMob" or "MoveMob", label)
+			return
+		end
+		spotPos, spotSince = nil, nil
+		if extraMob and (extraMob.HumanoidRootPart.Position - anchorPos).Magnitude > BRING_RADIUS then releaseMob(extraMob) extraMob = nil end
+		if not extraMob and not V.isBoss(anchorMob.Name) then
+			local same = cleanName(anchorMob.Name)
+			extraMob = findMob(function(m) return not V.isBoss(m.Name) and cleanName(m.Name) == same end, anchorPos, BRING_RADIUS, anchorMob)
+		end
+		local p = anchorMob.HumanoidRootPart.Position
+		if V.isBoss(anchorMob.Name) or (p - anchorPos).Magnitude > 30 then anchorPos = p end
+		local there = hover(root, CFrame.new(anchorPos + Vector3.new(0, HEIGHT, 0)))
+		setStatus(there and "HoverFarm" or "MoveMob", cleanName(anchorMob.Name))
+	end
+
+	function V.invoke(args)
+		local remote = RS:FindFirstChild("Remotes") and RS.Remotes:FindFirstChild("CommF_")
+		if not remote then return false, "không thấy CommF_" end
+		return pcall(function() return remote:InvokeServer(table.unpack(args)) end)
+	end
+	function V.report(key, ok, result)
+		local text = (ok and "" or "ERR ") .. tostring(result)
+		if V.reply[key] == text then return end
+		V.reply[key] = text
+		print("[OTF][" .. key .. "] " .. text)
+	end
+	function V.has(name)
+		local char, pack = player.Character, player:FindFirstChild("Backpack")
+		return (char and char:FindFirstChild(name)) ~= nil or (pack and pack:FindFirstChild(name)) ~= nil
+	end
+	function V.raceName()
+		local ok, race = pcall(function() return player.Data.Race.Value end)
+		return (ok and race ~= "") and tostring(race) or nil
+	end
+	function V.findNpc(from, word)
+		local best, bestDist = nil, math.huge
+		for _, place in ipairs({ workspace, RS }) do
+			local holder = place:FindFirstChild("NPCs")
+			for _, npc in ipairs(holder and holder:GetChildren() or {}) do
+				if npc:IsA("PVInstance") and string.find(npc.Name, word, 1, true) then
+					local pos = npc:GetPivot().Position
+					local d = (pos - from).Magnitude
+					if d < bestDist then best, bestDist = pos, d end
+				end
+			end
+		end
+		return best
+	end
+	function V.pressKey(name)
+		pcall(function()
+			local vim = game:GetService("VirtualInputManager")
+			vim:SendKeyEvent(true, Enum.KeyCode[name], false, game)
+			task.wait(0.05)
+			vim:SendKeyEvent(false, Enum.KeyCode[name], false, game)
+		end)
+	end
+	function V.ensureHaki()
+		local char = getParts()
+		if not char then return end
+		if char:FindFirstChild(HAKI.Marker) then V.hakiSeen, V.hakiChar = true, char return end
+		if V.hakiChar == char and not V.hakiSeen then return end
+		if os.clock() - (V.hakiAt or -math.huge) < HAKI.Cooldown then return end
+		V.hakiAt, V.hakiChar = os.clock(), char
+		local ok, res = V.invoke(HAKI.Args)
+		if not ok then V.hakiChar = nil end
+		V.report("Haki", ok, res)
+	end
+
+	local function getQuest()
+		local ok, level = pcall(function() return player.Data.Level.Value end)
+		if not ok then return nil end
+		local sea = getSea()
+		local manual
+		for _, q in ipairs(QuestData[sea] or {}) do if q.Level <= level then manual = q end end
+		return manual and table.clone(manual)
+	end
+	local function stepLevel(root, token)
+		local q = currentQuest or getQuest()
+		if not q then setStatus("Idle", "chờ quest") return end
+		currentQuest = q
+		if (root.Position - q.CFrameQuest.Position).Magnitude > 120 and V.countMobs(function(m) return isTarget(m.Name, namesFor(q.MobName)) end) == 0 then
+			if not hover(root, q.CFrameQuest * CFrame.new(0, 3, 0)) then setStatus("NPC", q.QuestName) return end
+			if os.clock() - lastStart > START_COOLDOWN then
+				lastStart = os.clock()
+				task.spawn(function() V.invoke({ "StartQuest", q.QuestName, q.LevelQuest }) end)
+			end
+		end
+		engage(root, function(m) return isTarget(m.Name, namesFor(q.MobName)) end, findSpots(namesFor(q.MobName)), q.MobName)
+	end
+	local function zoneSpots(zone)
+		if os.clock() - spotAt <= 5 and #spotList > 0 then return spotList end
+		spotAt = os.clock()
+		local list = findSpots(zone.Names)
+		if #list == 0 and zone.Default then table.insert(list, zone.Default.Position) end
+		spotList = list
+		return list
+	end
+	local function stepZone(root, zone, label)
+		local spots = zoneSpots(zone)
+		engage(root, function(m) return not isBossName(m.Name) and nameIn(m.Name, zone.Names) end, spots, label)
+	end
+	function V.isSummonBoss(m) return nameIn(m.Name, SUMMON.Bosses) end
+	function V.raidIsland(from)
+		local locations = workspace:FindFirstChild("_WorldOrigin") and workspace._WorldOrigin:FindFirstChild("Locations")
+		local best, bestNum = nil, 0
+		for _, o in ipairs(locations and locations:GetChildren() or {}) do
+			local num = tonumber(o.Name:match("^Island (%d)$"))
+			if num and o:IsA("PVInstance") then
+				local pos = o:GetPivot().Position
+				if num > bestNum and (pos - from).Magnitude < 4500 then best, bestNum = pos, num end
+			end
+		end
+		return best, bestNum
+	end
+	function V.stepRaid(root)
+		local island, num = V.raidIsland(root.Position)
+		if not island then leaveCombat() setStatus("Raid", "chờ vào raid") return end
+		local near = function(m) return (m.HumanoidRootPart.Position - root.Position).Magnitude < 1000 end
+		if (anchorMob and alive(anchorMob)) or findMob(near, root.Position, math.huge) then
+			engage(root, near, {}, "Raid")
+			setStatus("Raid", "Island " .. num)
+		elseif V.nextIsland then
+			hover(root, CFrame.new(island + Vector3.new(0, 60, 0)))
+			setStatus("Raid", "Next Island " .. num)
+		end
+	end
+	function V.isInsideCursedShip(root) return (root.Position - V.SHIP_DOOR).Magnitude < 2000 end
+	function V.enterCursedShip(root, onStatus)
+		if V.isInsideCursedShip(root) then return true end
+		leaveCombat()
+		local there = hover(root, CFrame.new(CURSED_SHIP_DOOR + Vector3.new(0, 2, 0)))
+		if onStatus then onStatus((root.Position - CURSED_SHIP_DOOR).Magnitude) end
+		if there and os.clock() - (V.doorAt or -math.huge) > 3 then
+			V.doorAt = os.clock()
+			task.spawn(function() V.invoke({ "requestEntrance", V.SHIP_DOOR }) end)
+		end
+		return false
+	end
+
+	local function cleanup()
+		resetMove() resetCombat() V.stopAura(nil)
+		spotList, spotAt, spotIndex = {}, 0, 1
+		if noclipConn then noclipConn:Disconnect() noclipConn = nil end
+		if beatConn then beatConn:Disconnect() beatConn = nil end
+		for part in pairs(changed) do if part.Parent then part.CanCollide = true end end
+		table.clear(changed)
+	end
+
+	local function step(token)
+		if token ~= modeToken then return end
+		local char, hum, root = getParts()
+		if not char then setStatus("Idle", "chờ hồi sinh") return end
+		if hum.Sit and activeMode ~= "Race" then hum.Sit = false end
+		if activeMode == "Level" then stepLevel(root, token)
+		elseif activeMode == "Bone" then stepZone(root, ZONE.Bone, "Haunted Castle")
+		elseif activeMode == "Cake" then stepZone(root, ZONE.Cake, "Cake Island")
+		elseif activeMode == "Blackbeard" then
+			local b = findMob(function(m) return nameIn(m.Name, BLACKBEARD.Names) end, Vector3.zero, math.huge)
+			if b then engage(root, function(m) return m == b end, {}, "Blackbeard") else hover(root, BLACKBEARD.Spot + Vector3.new(0, 35, 0)) setStatus("Blackbeard", "waiting") end
+		elseif activeMode == "Raid" then V.stepRaid(root)
+		elseif activeMode == "GetRace" and V.stepGetRace then V.stepGetRace(root, token)
+		elseif activeMode == "Materials" then
+			local cfg = MATERIAL_MAP[V.selectedMaterial or "none"]
+			if not cfg or #cfg.Mobs == 0 then setStatus("Materials", "chọn nguyên liệu") return end
+			if V.selectedMaterial == "Ectoplasm" and getSea() == 2 and not V.enterCursedShip(root) then return end
+			engage(root, function(m) return isTarget(m.Name, cfg.Mobs) end, cfg.Spot and { cfg.Spot } or findSpots(cfg.Mobs), V.selectedMaterial)
+		elseif activeMode == "ObsFarm" then
+			local m = findMob(function(x) return not isBossName(x.Name) end, root.Position, math.huge)
+			if m then hover(root, CFrame.new(m.HumanoidRootPart.Position + Vector3.new(0, HEIGHT + 8, 0))) setStatus("ObsFarm", cleanName(m.Name)) end
+		elseif activeMode and activeMode:find("^Mastery") then
+			local kind = activeMode:gsub("^Mastery", "")
+			local tool = findToolByKind(kind)
+			local m = findMob(function(x) return not isBossName(x.Name) end, root.Position, math.huge)
+			if tool and m and hover(root, CFrame.new(m.HumanoidRootPart.Position + Vector3.new(0, HEIGHT, 0))) then
+				equipSpecificTool(tool) V.click(tool)
+			end
+		end
+	end
+
+	local function setMode(mode)
+		if activeMode then ui.setFeature(MODE_LABEL[activeMode], false) end
+		modeToken += 1
+		local token = modeToken
+		activeMode = nil
+		if mode and V.stopTele then V.stopTele() end
+		cleanup()
+		activeMode = mode
+		for k in pairs(MODE_LABEL) do ui.setToggleState(k, k == mode, true) end
+		ui.setFarmStatus("")
+		if not mode then return end
+		ui.setFeature(MODE_LABEL[mode], true)
+		noclipConn = RunService.Stepped:Connect(function()
+			local char = player.Character
+			for _, p in ipairs(char and char:GetDescendants() or {}) do
+				if p:IsA("BasePart") and p.CanCollide then changed[p] = true p.CanCollide = false end
+			end
+		end)
+		beatConn = RunService.Heartbeat:Connect(onHeartbeat)
+		task.spawn(function() while token == modeToken and gui.Parent do pcall(step, token) task.wait(0.1) end end)
+		task.spawn(function() while token == modeToken and gui.Parent do pcall(fastAttack) task.wait(ATTACK_DELAY) end end)
+	end
+
+	local function modeCallback(mode)
+		return function(on) if on then setMode(mode) elseif activeMode == mode then setMode(nil) end end
+	end
+
+	ctx.farm = {
+		getSea = getSea, getParts = getParts, cleanName = cleanName, isBossName = isBossName,
+		nameIn = nameIn, isTarget = isTarget, findMob = findMob, findSpots = findSpots,
+		hover = hover, engage = engage, leaveCombat = leaveCombat, setStatus = setStatus,
+		equipWeapon = equipWeapon, equipSpecificTool = equipSpecificTool, findToolByKind = findToolByKind,
+		setMode = setMode, modeCallback = modeCallback, shown = shown,
+	}
+
+	ui.createCycle(farmPage, "Farm Weapon", WEAPON.Order, 0, function(kind) V.weapon = kind end)
+	ui.createToggle(farmPage, "Level", MODE_LABEL.Level, 1, modeCallback("Level"))
+	ui.createSection(farmPage, "Bone", 2)
+	ui.createToggle(farmPage, "Bone", MODE_LABEL.Bone, 4, modeCallback("Bone"))
+	ui.createToggle(farmPage, "RandomBone", "Auto Random Bone", 5, function(on)
+		ui.setFeature("Auto Random Bone", on)
+		V.auxToken.RandomBone += 1
+		local t = V.auxToken.RandomBone
+		if on then task.spawn(function()
+			while t == V.auxToken.RandomBone and gui.Parent do
+				local ok, res = V.invoke({ "Bones", "Buy", 1, 1 })
+				if V.boneLabel then V.boneLabel.Text = "Random Bone: " .. tostring(res) end
+				task.wait(ok and 1.5 or 4)
+			end
+		end) end
+	end)
+	V.boneLabel = ui.make("TextLabel", { Size = UDim2.new(1, -8, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = "Random Bone: -", Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = Theme.Muted, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 6, ZIndex = 55 }, farmPage)
+	ui.createSection(farmPage, "Blackbeard", 7)
+	ui.createToggle(farmPage, "Blackbeard", MODE_LABEL.Blackbeard, 9, modeCallback("Blackbeard"))
+	ui.createSection(farmPage, "Katakuri", 10)
+	ui.createToggle(farmPage, "Cake", MODE_LABEL.Cake, 12, modeCallback("Cake"))
+	ui.createToggle(farmPage, "Summon", "Summon Katakuri", 13, function(on)
+		ui.setFeature("Summon Katakuri", on)
+		V.auxToken.Summon += 1
+		local t = V.auxToken.Summon
+		if on then task.spawn(function() while t == V.auxToken.Summon and gui.Parent do V.invoke(SUMMON.Args) task.wait(SUMMON.Cooldown) end end) end
+	end)
+	ui.createSection(farmPage, "Instinct / Observation", 14)
+	V.obsLabel = ui.make("TextLabel", { Size = UDim2.new(1, -8, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = "Observation\nĐiểm né hiện tại: ?", Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = Theme.Muted, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 16, ZIndex = 55 }, farmPage)
+	ui.createToggle(farmPage, "ObsFarm", MODE_LABEL.ObsFarm, 17, modeCallback("ObsFarm"))
+	ui.createToggle(farmPage, "ObsHop", "Auto Farm Observation Hop", 18, function(on)
+		V.obsHop = on
+		if on then pcall(function() TeleportService:Teleport(game.PlaceId, player) end) end
+	end)
+	ui.createSection(farmPage, "Mastery & Health", 19)
+	ui.createToggle(farmPage, "MasteryFruit", MODE_LABEL.MasteryFruit, 22, modeCallback("MasteryFruit"))
+	ui.createToggle(farmPage, "MasteryGun", MODE_LABEL.MasteryGun, 23, modeCallback("MasteryGun"))
+	ui.createToggle(farmPage, "MasterySword", MODE_LABEL.MasterySword, 25, modeCallback("MasterySword"))
+	ui.createSection(farmPage, "Materials", 26)
+	ui.createCycle(farmPage, "Choose Material", { "none", "Ectoplasm", "Scrap Metal", "Leather", "Angel Wings", "Magma Ore", "Mystic Droplet", "Conjured Cocoa", "Dragon Scale", "Gunpowder", "Fish Tail", "Mini Tusk" }, 28, function(mat) V.selectedMaterial = mat end, 1)
+	ui.createToggle(farmPage, "Materials", MODE_LABEL.Materials, 29, modeCallback("Materials"))
+
+	gui.Destroying:Connect(function() setMode(nil) end)
+end
