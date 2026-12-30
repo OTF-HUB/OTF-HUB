@@ -17,6 +17,8 @@ return function(ctx)
 	local VERIFY_MODE = ctx.VERIFY_MODE == true
 
 	local SPEED, HEIGHT = 300, 16
+	local WAIT_HEIGHT = 140
+	local PLAYER_AVOID_RADIUS = 220
 	local ARRIVE_DIST = 12
 	local ATTACK_DELAY = 0.025 -- tăng nhẹ nếu server bỏ hit
 	local ATTACK_MAX_EXTRA = 6
@@ -127,7 +129,7 @@ return function(ctx)
 	local SkipQuest = { BartiloQuest = true, CitizenQuest = true }
 
 	local activeTween, tweenGoal, noclipConn, beatConn
-	local anchorCFrame, anchorMob, anchorPos, extraMob, spotPos
+	local anchorCFrame, anchorMob, anchorPos, extraMob, spotPos, safeWaitPos
 	local changed, mobState = {}, {}
 	local lastDist, lastCheck, fallbackUntil, lastStep, progressGoal = nil, 0, 0, 0, nil
 	local currentQuest, activeKey, hiddenSince, pendingSince
@@ -504,8 +506,35 @@ return function(ctx)
 		end
 		return false
 	end
-	local function resetCombat() anchorCFrame, spotPos, spotSince, anchorMob, anchorPos, extraMob = nil, nil, nil, nil, nil, nil releaseMobs() end
+	local function resetCombat() anchorCFrame, spotPos, spotSince, anchorMob, anchorPos, extraMob, safeWaitPos = nil, nil, nil, nil, nil, nil, nil releaseMobs() end
 	local function leaveCombat() if anchorMob or extraMob then resetCombat() end end
+
+	local function nearestOtherPlayerDist(pos)
+		local best = math.huge
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= player and p.Character then
+				local root = p.Character:FindFirstChild("HumanoidRootPart")
+				if root then
+					local d = (root.Position - pos).Magnitude
+					if d < best then best = d end
+				end
+			end
+		end
+		return best
+	end
+	local function safeWaitGoal(root, basePos)
+		local anchor = safeWaitPos or basePos or root.Position
+		local goal = anchor + Vector3.new(0, WAIT_HEIGHT, 0)
+		if nearestOtherPlayerDist(goal) < PLAYER_AVOID_RADIUS then
+			local angle = (os.clock() * 0.25) % (math.pi * 2)
+			local candidate = anchor + Vector3.new(math.cos(angle) * 180, WAIT_HEIGHT + 40, math.sin(angle) * 180)
+			if nearestOtherPlayerDist(candidate) > nearestOtherPlayerDist(goal) then
+				goal = candidate
+			end
+		end
+		safeWaitPos = Vector3.new(goal.X, goal.Y - WAIT_HEIGHT, goal.Z)
+		return CFrame.new(goal)
+	end
 
 	function V.inSafeZone()
 		local now = os.clock()
@@ -548,14 +577,20 @@ return function(ctx)
 			anchorPos = anchorMob and anchorMob.HumanoidRootPart.Position
 		end
 		if not anchorMob then
-			if #spots == 0 then spotPos = nil setStatus("NoSpot", label) return end
+			-- Hết quái: giữ vị trí chờ cao & né player thay vì bay loạn xạ đổi bãi
+			if #spots == 0 then
+				if not safeWaitPos then setStatus("NoSpot", label) return end
+				local there = hover(root, safeWaitGoal(root, safeWaitPos))
+				setStatus(there and "WaitSafe" or "MoveSafe", label)
+				return
+			end
 			spotPos = spots[(spotIndex - 1) % #spots + 1]
-			local there = hover(root, CFrame.new(spotPos + Vector3.new(0, 30, 0)))
-			if there then spotSince = spotSince or os.clock() if os.clock() - spotSince > SPOT_DWELL then spotIndex += 1 spotSince = nil end else spotSince = nil end
-			setStatus(there and "WaitMob" or "MoveMob", label)
+			local there = hover(root, safeWaitGoal(root, spotPos))
+			if there then spotSince = spotSince or os.clock() if os.clock() - spotSince > SPOT_DWELL * 3 then spotIndex += 1 spotSince = nil end else spotSince = nil end
+			setStatus(there and "WaitSafe" or "MoveSafe", label)
 			return
 		end
-		spotPos, spotSince = nil, nil
+		spotPos, spotSince, safeWaitPos = nil, nil, anchorMob.HumanoidRootPart.Position
 		if extraMob and (extraMob.HumanoidRootPart.Position - anchorPos).Magnitude > BRING_RADIUS then releaseMob(extraMob) extraMob = nil end
 		if not extraMob and not V.isBoss(anchorMob.Name) then
 			local same = cleanName(anchorMob.Name)
@@ -1110,7 +1145,6 @@ return function(ctx)
 			end
 		end
 
-		-- Đã có quest thì bỏ neo NPC ngay để bay thẳng tới bãi quái
 		if anchorCFrame and q.CFrameQuest and (anchorCFrame.Position - q.CFrameQuest.Position).Magnitude < 30 then
 			anchorCFrame = nil
 			clearForces(root)
@@ -1181,6 +1215,14 @@ return function(ctx)
 		table.clear(changed)
 	end
 
+	local function fireFarmStart(mode, token)
+		local label = MODE_LABEL[mode] or mode
+		if type(V.onFarmStart) == "function" then pcall(V.onFarmStart, mode, token, label) end
+		if type(Hooks) == "table" and type(Hooks.onFarmStart) == "function" then
+			pcall(Hooks.onFarmStart, mode, token, label)
+		end
+	end
+
 	local function step(token)
 		if token ~= modeToken then return end
 		local char, hum, root = getParts()
@@ -1212,6 +1254,9 @@ return function(ctx)
 				anchorPos = m.HumanoidRootPart.Position
 				hover(root, CFrame.new(anchorPos + Vector3.new(0, HEIGHT + 8, 0)))
 				setStatus("ObsFarm", cleanName(m.Name))
+			else
+				local _, _, r = getParts()
+				if r then hover(r, safeWaitGoal(r, safeWaitPos)) setStatus("WaitSafe", "ObsFarm") end
 			end
 		elseif activeMode and activeMode:find("^Mastery") then
 			local kind = activeMode:gsub("^Mastery", "")
@@ -1224,6 +1269,9 @@ return function(ctx)
 					equipSpecificTool(tool)
 					V.click(tool)
 				end
+			elseif tool then
+				hover(root, safeWaitGoal(root, safeWaitPos))
+				setStatus("WaitSafe", activeMode)
 			end
 		end
 	end
@@ -1257,6 +1305,7 @@ return function(ctx)
 		ui.setFarmStatus("")
 		if not mode then return end
 		ui.setFeature(MODE_LABEL[mode], true)
+		fireFarmStart(mode, token)
 		noclipConn = RunService.Stepped:Connect(function()
 			local char = player.Character
 			for _, p in ipairs(char and char:GetDescendants() or {}) do
@@ -1284,6 +1333,8 @@ return function(ctx)
 		hover = hover, engage = engage, leaveCombat = leaveCombat, setStatus = setStatus,
 		equipWeapon = equipWeapon, equipSpecificTool = equipSpecificTool, findToolByKind = findToolByKind,
 		setMode = setMode, modeCallback = modeCallback, shown = shown,
+		setWaitHeight = function(h) if type(h) == "number" and h >= 0 then WAIT_HEIGHT = h end end,
+		getWaitSpot = function() return safeWaitPos end,
 	}
 
 	ui.createCycle(farmPage, "Farm Weapon", WEAPON.Order, 0, function(kind) V.weapon = kind end)
