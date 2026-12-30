@@ -38,7 +38,8 @@ return function(ctx)
 		retryAfter = 0,
 		lastError = nil,
 		returnState = STATES.CHECK_PREREQUISITES,
-		blockedTargets = {}, -- [key] = expireAt
+		blockedTargets = {},
+		notifiedGhoul = false,
 	}
 
 	local statusLabel = ui.make("TextLabel", {
@@ -59,6 +60,16 @@ return function(ctx)
 		if statusLabel and statusLabel.Parent then
 			statusLabel.Text = "Ghoul Race: " .. tostring(text)
 		end
+	end
+
+	local function notify(title, text)
+		pcall(function()
+			game:GetService("StarterGui"):SetCore("SendNotification", {
+				Title = title,
+				Text = text,
+				Duration = 5,
+			})
+		end)
 	end
 
 	local function transitionTo(nextState)
@@ -442,8 +453,16 @@ return function(ctx)
 			end
 
 			local now = os.clock()
-			if isGhoulRace() then
-				transitionTo(STATES.COMPLETED)
+
+			-- Nếu đã có tộc Ghoul sẵn thì vẫn bay tới NPC để tương tác rồi mới thông báo
+			if isGhoulRace() and manager.state ~= STATES.MOVE_TO_NPC
+				and manager.state ~= STATES.INTERACT_NPC
+				and manager.state ~= STATES.VERIFY_GHOUL
+				and manager.state ~= STATES.COMPLETED
+				and manager.state ~= STATES.RECOVERY
+			then
+				transitionTo(STATES.MOVE_TO_NPC)
+				continue
 			end
 
 			if (now - manager.stateEnteredAt) > 60 and manager.state ~= STATES.WAIT_BOSS and manager.state ~= STATES.COMPLETED then
@@ -527,7 +546,7 @@ return function(ctx)
 				setStatus("MOVE_TO_NPC")
 				local npc = findExperimenterNpc(root.Position, now)
 				if not npc then
-					enterRecovery("Không tìm thấy NPC", STATES.ACQUIRE_TORCH, nil)
+					enterRecovery("Không tìm thấy NPC", isGhoulRace() and STATES.MOVE_TO_NPC or STATES.ACQUIRE_TORCH, nil)
 					continue
 				end
 				activeNpc = npc
@@ -590,7 +609,11 @@ return function(ctx)
 				end
 
 			elseif manager.state == STATES.COMPLETED then
-				setStatus("COMPLETED (Ghoul)")
+				setStatus("Bạn đã lấy tộc Ghoul!")
+				if not manager.notifiedGhoul then
+					manager.notifiedGhoul = true
+					notify("OTF HUB", "Bạn đã lấy tộc Ghoul!")
+				end
 				task.wait(3.0)
 			end
 		end
@@ -609,6 +632,7 @@ return function(ctx)
 		manager.enabled = true
 		manager.attempts = 0
 		manager.lastError = nil
+		manager.notifiedGhoul = false
 		table.clear(manager.blockedTargets)
 		setNoclip(true)
 
