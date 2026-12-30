@@ -16,10 +16,8 @@ return function(ctx)
 	local farmPage = ctx.pages["Farm"]
 	local VERIFY_MODE = ctx.VERIFY_MODE == true
 
-	local SPEED, HEIGHT = 300, 16
-	local WAIT_HEIGHT = 120
-	local ROAM_RADIUS = 75
-	local PLAYER_AVOID_RADIUS = 220
+	local SPEED, HEIGHT = 300, 48
+	local WAIT_HEIGHT = 180
 	local ARRIVE_DIST = 12
 	local ATTACK_DELAY = 0.045 -- nhịp tối ưu tránh server bỏ damage
 	local ATTACK_MAX_EXTRA = 6
@@ -135,6 +133,7 @@ return function(ctx)
 	local lastDist, lastCheck, fallbackUntil, lastStep, progressGoal = nil, 0, 0, 0, nil
 	local currentQuest, activeKey, hiddenSince, pendingSince
 	local questLockedKey, questEverSeen, questCompletedAt = nil, false, 0
+	local questCompletedKey, questHoldUntil = nil, 0
 	local lastStart, questSentAt, questSentKey, acceptedAt, kills = 0, 0, nil, 0, 0
 	local startOk, questActive, guiWorks = false, false, false
 	local questSrc, lastErr, stateName = "-", "-", "Idle"
@@ -434,8 +433,8 @@ return function(ctx)
 			kindOverride = activeMode:gsub("^Mastery", "")
 		end
 
-		local target = alive(anchorMob) and anchorMob or findMob(function() return true end, root.Position, 120)
-		if not target or (target.HumanoidRootPart.Position - root.Position).Magnitude > 120 then return end
+		local target = alive(anchorMob) and anchorMob or findMob(function() return true end, root.Position, 160)
+		if not target or (target.HumanoidRootPart.Position - root.Position).Magnitude > 160 then return end
 
 		local tool, kind
 		if kindOverride then
@@ -456,7 +455,7 @@ return function(ctx)
 		local folder = workspace:FindFirstChild("Enemies")
 		if folder and #others < ATTACK_MAX_EXTRA then
 			for _, m in ipairs(folder:GetChildren()) do
-				if m ~= target and m ~= extraMob and alive(m) and (m.HumanoidRootPart.Position - root.Position).Magnitude <= 95 then
+				if m ~= target and m ~= extraMob and alive(m) and (m.HumanoidRootPart.Position - root.Position).Magnitude <= 120 then
 					table.insert(others, { m, m.HumanoidRootPart })
 					if #others >= ATTACK_MAX_EXTRA then break end
 				end
@@ -523,32 +522,11 @@ return function(ctx)
 	local function resetCombat() anchorCFrame, spotPos, spotSince, anchorMob, anchorPos, extraMob, safeWaitPos = nil, nil, nil, nil, nil, nil, nil releaseMobs() end
 	local function leaveCombat() if anchorMob or extraMob then resetCombat() end end
 
-	local function nearestOtherPlayerDist(pos)
-		local best = math.huge
-		for _, p in ipairs(Players:GetPlayers()) do
-			if p ~= player and p.Character then
-				local root = p.Character:FindFirstChild("HumanoidRootPart")
-				if root then
-					local d = (root.Position - pos).Magnitude
-					if d < best then best = d end
-				end
-			end
-		end
-		return best
-	end
-	local function safeWaitGoal(root, basePos)
+	-- Đứng yên ở độ cao WAIT_HEIGHT phía trên khu vực farm (không bay đảo/lượn loạn xạ)
+	local function highWaitGoal(root, basePos)
 		local center = safeWaitPos or basePos or root.Position
 		safeWaitPos = center
-		local angle = os.clock() * 0.45
-		local goal = center + Vector3.new(math.cos(angle) * ROAM_RADIUS, WAIT_HEIGHT, math.sin(angle) * ROAM_RADIUS)
-		if nearestOtherPlayerDist(goal) < PLAYER_AVOID_RADIUS then
-			local altAngle = angle + math.pi
-			local candidate = center + Vector3.new(math.cos(altAngle) * (ROAM_RADIUS * 1.6), WAIT_HEIGHT + 35, math.sin(altAngle) * (ROAM_RADIUS * 1.6))
-			if nearestOtherPlayerDist(candidate) > nearestOtherPlayerDist(goal) then
-				goal = candidate
-			end
-		end
-		return CFrame.new(goal)
+		return CFrame.new(center + Vector3.new(0, WAIT_HEIGHT, 0))
 	end
 
 	function V.inSafeZone()
@@ -594,15 +572,15 @@ return function(ctx)
 		if not anchorMob then
 			if #spots == 0 then
 				if not safeWaitPos then setStatus("NoSpot", label) return end
-				moveTo(root, safeWaitGoal(root, safeWaitPos))
-				setStatus("RoamWait", label)
+				hover(root, highWaitGoal(root, safeWaitPos))
+				setStatus("HighWait", label)
 				return
 			end
 			spotPos = spots[(spotIndex - 1) % #spots + 1]
-			moveTo(root, safeWaitGoal(root, spotPos))
+			hover(root, highWaitGoal(root, spotPos))
 			spotSince = spotSince or os.clock()
 			if os.clock() - spotSince > SPOT_DWELL * 2.5 then spotIndex += 1 spotSince = nil end
-			setStatus("RoamWait", label)
+			setStatus("HighWait", label)
 			return
 		end
 		spotPos, spotSince, safeWaitPos = nil, nil, anchorMob.HumanoidRootPart.Position
@@ -990,7 +968,7 @@ return function(ctx)
 						engage(root, function(m) return isTarget(m.Name, RACE.FlowerMob) end, findSpots(RACE.FlowerMob), "Yellow Flower")
 						return
 					else
-						moveTo(root, safeWaitGoal(root, root.Position))
+						hover(root, highWaitGoal(root, root.Position))
 						setStatus("Race", "V2: chờ hoa xuất hiện: " .. table.concat(missing, ", "))
 						return
 					end
@@ -1144,6 +1122,8 @@ return function(ctx)
 		if visible then
 			if done then
 				questCompletedAt = now
+				questCompletedKey = qKey
+				questHoldUntil = now + 4
 				questLockedKey = nil
 				questEverSeen = false
 				questSentAt = 0
@@ -1152,18 +1132,21 @@ return function(ctx)
 				questEverSeen = true
 				questLockedKey = qKey
 			end
-		elseif questEverSeen or (questSentKey == qKey and now - questSentAt >= 6) then
+		elseif questEverSeen then
 			questCompletedAt = now
+			questCompletedKey = qKey
+			questHoldUntil = now + 4
 			questLockedKey = nil
 			questEverSeen = false
 			questSentAt = 0
 			questSentKey = nil
 		end
 
+		local completedHold = (questCompletedKey == qKey and now < questHoldUntil)
 		local lockedActive = (questLockedKey == qKey) and not done
 		local justSent = (questSentKey == qKey and questSentAt > 0 and now - questSentAt < 6)
 		local cooldownAfterDone = (questCompletedAt > 0 and now - questCompletedAt < DONE_DEBOUNCE)
-		local active = lockedActive or justSent or cooldownAfterDone
+		local active = lockedActive or justSent or cooldownAfterDone or completedHold
 
 		if not active then
 			leaveCombat()
@@ -1286,7 +1269,7 @@ return function(ctx)
 		elseif activeMode == "Cake" then stepZone(root, ZONE.Cake, "Cake Island")
 		elseif activeMode == "Blackbeard" then
 			local b = findMob(function(m) return nameIn(m.Name, BLACKBEARD.Names) end, Vector3.zero, math.huge)
-			if b then engage(root, function(m) return m == b end, {}, "Blackbeard") else moveTo(root, safeWaitGoal(root, BLACKBEARD.Spot)) setStatus("Blackbeard", "waiting") end
+			if b then engage(root, function(m) return m == b end, {}, "Blackbeard") else hover(root, highWaitGoal(root, BLACKBEARD.Spot)) setStatus("Blackbeard", "waiting") end
 		elseif activeMode == "Raid" then V.stepRaid(root)
 		elseif activeMode == "Race" then stepRaceUpgrade(root)
 		elseif activeMode == "GetRace" and V.stepGetRace then
@@ -1309,7 +1292,7 @@ return function(ctx)
 				setStatus("ObsFarm", cleanName(m.Name))
 			else
 				local _, _, r = getParts()
-				if r then moveTo(r, safeWaitGoal(r, safeWaitPos)) setStatus("RoamWait", "ObsFarm") end
+				if r then hover(r, highWaitGoal(r, safeWaitPos)) setStatus("HighWait", "ObsFarm") end
 			end
 		elseif activeMode and activeMode:find("^Mastery") then
 			local kind = activeMode:gsub("^Mastery", "")
@@ -1323,8 +1306,8 @@ return function(ctx)
 					V.click(tool)
 				end
 			elseif tool then
-				moveTo(root, safeWaitGoal(root, safeWaitPos))
-				setStatus("RoamWait", activeMode)
+				hover(root, highWaitGoal(root, safeWaitPos))
+				setStatus("HighWait", activeMode)
 			end
 		end
 	end
@@ -1336,6 +1319,7 @@ return function(ctx)
 		activeMode = nil
 		questSentAt, questSentKey, hiddenSince = 0, nil, nil
 		questLockedKey, questEverSeen, questCompletedAt = nil, false, 0
+		questCompletedKey, questHoldUntil = nil, 0
 		if mode and V.stopTele then V.stopTele() end
 		cleanup()
 		activeMode = mode
