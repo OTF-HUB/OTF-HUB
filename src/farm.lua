@@ -22,6 +22,7 @@ return function(ctx)
 	local ATTACK_DELAY = 0.045 -- nhịp tối ưu tránh server bỏ damage
 	local ATTACK_MAX_EXTRA = 6
 	local BRING_RADIUS = 180
+	local MAGNET_MAX_MOBS = 8
 	local LOCK_DRIFT = 4
 	local DONE_DEBOUNCE = 0.6
 	local START_COOLDOWN = 1.6
@@ -82,7 +83,8 @@ return function(ctx)
 	ctx.getModeToken = function() return modeToken end
 
 	local V = {
-		weapon = "Melee", gom = "-", raceCache = {}, raceAt = {}, summonAt = -math.huge, busy = nil, spotSource = "-",
+		weapon = "Melee", gom = "-", mobMagnetEnabled = true, magnetFilter = nil,
+		raceCache = {}, raceAt = {}, summonAt = -math.huge, busy = nil, spotSource = "-",
 		healthPercent = 30, swordMasteryTarget = 600, selectedMaterial = "none", obsHop = false,
 		SHIP_DOOR = Vector3.new(923.21, 126.98, 32852.83),
 		SHIP_ENTER_CF = CFrame.new(-6500.5, 87.2, -125.1),
@@ -129,7 +131,7 @@ return function(ctx)
 
 	local activeTween, tweenGoal, noclipConn, beatConn
 	local anchorCFrame, anchorMob, anchorPos, extraMob, spotPos, safeWaitPos
-	local changed, mobState = {}, {}
+	local changed, mobState, magnetList = {}, {}, {}
 	local lastDist, lastCheck, fallbackUntil, lastStep, progressGoal = nil, 0, 0, 0, nil
 	local currentQuest, activeKey, hiddenSince, pendingSince
 	local questLockedKey, questEverSeen, questCompletedAt = nil, false, 0
@@ -331,6 +333,7 @@ return function(ctx)
 	local function releaseMobs()
 		for mob in pairs(mobState) do releaseMob(mob) end
 		table.clear(mobState)
+		table.clear(magnetList)
 		V.gom = "-"
 	end
 	local function pull(mob, pos)
@@ -353,6 +356,61 @@ return function(ctx)
 		end)
 		return state
 	end
+
+	-- Mob Magnet: gom toàn bộ quái hợp lệ quanh centerPos cho mọi mode farm
+	local function mobMagnet(centerPos, anchor, filter, maxCount)
+		if not V.mobMagnetEnabled or V.dry() or not centerPos then
+			table.clear(magnetList)
+			V.gom = "-"
+			return
+		end
+		local limit = maxCount or MAGNET_MAX_MOBS
+		local folder = workspace:FindFirstChild("Enemies")
+		if not folder then return end
+
+		local baseName = (anchor and alive(anchor)) and cleanName(anchor.Name) or nil
+		local candidates = {}
+		for _, m in ipairs(folder:GetChildren()) do
+			if m ~= anchor and alive(m) and not V.isBoss(m.Name) then
+				local okFilter = true
+				if filter then
+					local pass, err = pcall(filter, m)
+					okFilter = pass and err == true
+				elseif baseName then
+					okFilter = cleanName(m.Name) == baseName
+				end
+				if okFilter then
+					local d = (m.HumanoidRootPart.Position - centerPos).Magnitude
+					if d <= BRING_RADIUS then
+						table.insert(candidates, { mob = m, dist = d })
+					end
+				end
+			end
+		end
+		table.sort(candidates, function(a, b) return a.dist < b.dist end)
+
+		table.clear(magnetList)
+		local heldCount, localCount = 0, 0
+		for i = 1, math.min(#candidates, limit) do
+			local m = candidates[i].mob
+			local angle = (i / math.max(1, math.min(#candidates, limit))) * math.pi * 2
+			local slotPos = centerPos + Vector3.new(math.cos(angle) * 4.5, 0, math.sin(angle) * 4.5)
+			local st = pull(m, slotPos)
+			if st then
+				table.insert(magnetList, m)
+				if st == "held" then heldCount += 1 else localCount += 1 end
+			end
+		end
+		extraMob = magnetList[1]
+		if #magnetList == 0 then
+			V.gom = "-"
+		elseif heldCount > 0 then
+			V.gom = "held:" .. #magnetList
+		else
+			V.gom = "local:" .. localCount
+		end
+	end
+
 	local function clearForces(root)
 		for _, c in ipairs(root:GetChildren()) do if c.Name:sub(1, 4) == "OTF_" then c:Destroy() end end
 	end
@@ -381,11 +439,7 @@ return function(ctx)
 				if alive(anchorMob) then
 					pull(anchorMob, anchorPos)
 				end
-				if alive(extraMob) then
-					V.gom = pull(extraMob, anchorPos + Vector3.new(4, 0, 0)) or "none"
-				else
-					V.gom = "-"
-				end
+				mobMagnet(anchorPos, anchorMob, V.magnetFilter, MAGNET_MAX_MOBS)
 			end
 		end)
 	end
@@ -451,11 +505,19 @@ return function(ctx)
 		if kind ~= "Melee" and kind ~= "Sword" then return end
 
 		local others = {}
-		if alive(extraMob) and extraMob ~= target then table.insert(others, { extraMob, extraMob.HumanoidRootPart }) end
+		for _, m in ipairs(magnetList) do
+			if m ~= target and alive(m) then
+				table.insert(others, { m, m.HumanoidRootPart })
+				if #others >= ATTACK_MAX_EXTRA then break end
+			end
+		end
+		if alive(extraMob) and extraMob ~= target and #others < ATTACK_MAX_EXTRA then
+			table.insert(others, { extraMob, extraMob.HumanoidRootPart })
+		end
 		local folder = workspace:FindFirstChild("Enemies")
 		if folder and #others < ATTACK_MAX_EXTRA then
 			for _, m in ipairs(folder:GetChildren()) do
-				if m ~= target and m ~= extraMob and alive(m) and (m.HumanoidRootPart.Position - root.Position).Magnitude <= 120 then
+				if m ~= target and alive(m) and (m.HumanoidRootPart.Position - root.Position).Magnitude <= 120 then
 					table.insert(others, { m, m.HumanoidRootPart })
 					if #others >= ATTACK_MAX_EXTRA then break end
 				end
@@ -519,10 +581,10 @@ return function(ctx)
 		end
 		return false
 	end
-	local function resetCombat() anchorCFrame, spotPos, spotSince, anchorMob, anchorPos, extraMob, safeWaitPos = nil, nil, nil, nil, nil, nil, nil releaseMobs() end
-	local function leaveCombat() if anchorMob or extraMob then resetCombat() end end
+	local function resetCombat() anchorCFrame, spotPos, spotSince, anchorMob, anchorPos, extraMob, safeWaitPos = nil, nil, nil, nil, nil, nil, nil V.magnetFilter = nil releaseMobs() end
+	local function leaveCombat() if anchorMob or extraMob or #magnetList > 0 then resetCombat() end end
 
-	-- Đứng yên ở độ cao WAIT_HEIGHT phía trên khu vực farm (không bay đảo/lượn loạn xạ)
+	-- Đứng yên ở độ cao WAIT_HEIGHT phía trên khu vực farm
 	local function highWaitGoal(root, basePos)
 		local center = safeWaitPos or basePos or root.Position
 		safeWaitPos = center
@@ -562,6 +624,7 @@ return function(ctx)
 	local function engage(root, accept, spots, label)
 		if extraMob and not alive(extraMob) then kills += 1 releaseMob(extraMob) extraMob = nil end
 		if anchorMob and not alive(anchorMob) then kills += 1 anchorMob, anchorPos = nil, nil end
+		V.magnetFilter = accept
 		local seen = anchorMob or findMob(accept, root.Position, math.huge)
 		local dest = seen and seen.HumanoidRootPart.Position or (#spots > 0 and spots[(spotIndex - 1) % #spots + 1]) or nil
 		if V.escapeSafe(root, dest) then return end
@@ -584,16 +647,11 @@ return function(ctx)
 			return
 		end
 		spotPos, spotSince, safeWaitPos = nil, nil, anchorMob.HumanoidRootPart.Position
-		if extraMob and (extraMob.HumanoidRootPart.Position - anchorPos).Magnitude > BRING_RADIUS then releaseMob(extraMob) extraMob = nil end
-		if not extraMob and not V.isBoss(anchorMob.Name) then
-			local same = cleanName(anchorMob.Name)
-			extraMob = findMob(function(m) return not V.isBoss(m.Name) and cleanName(m.Name) == same end, anchorPos, BRING_RADIUS, anchorMob)
-		end
 		local p = anchorMob.HumanoidRootPart.Position
 		if V.isBoss(anchorMob.Name) or (p - anchorPos).Magnitude > 30 then anchorPos = p end
 		if anchorPos and not V.dry() then
 			pull(anchorMob, anchorPos)
-			if extraMob then V.gom = pull(extraMob, anchorPos + Vector3.new(4, 0, 0)) or "none" end
+			mobMagnet(anchorPos, anchorMob, accept, MAGNET_MAX_MOBS)
 		end
 		local there = hover(root, CFrame.new(anchorPos + Vector3.new(0, HEIGHT, 0)))
 		setStatus(there and "HoverFarm" or "MoveMob", cleanName(anchorMob.Name))
@@ -1220,6 +1278,10 @@ return function(ctx)
 		if not island then leaveCombat() setStatus("Raid", "chờ vào raid") return end
 		local near = function(m) return (m.HumanoidRootPart.Position - root.Position).Magnitude < 1000 end
 		if (anchorMob and alive(anchorMob)) or findMob(near, root.Position, math.huge) then
+			if anchorMob and alive(anchorMob) then
+				anchorPos = anchorMob.HumanoidRootPart.Position
+				mobMagnet(anchorPos, anchorMob, near, MAGNET_MAX_MOBS)
+			end
 			engage(root, near, {}, "Raid")
 			setStatus("Raid", "Island " .. num)
 		elseif V.nextIsland then
@@ -1284,10 +1346,14 @@ return function(ctx)
 			if V.selectedMaterial == "Ectoplasm" and getSea() == 2 and not V.enterCursedShip(root) then return end
 			engage(root, function(m) return isTarget(m.Name, cfg.Mobs) end, cfg.Spot and { cfg.Spot } or findSpots(cfg.Mobs), V.selectedMaterial)
 		elseif activeMode == "ObsFarm" then
-			local m = findMob(function(x) return not isBossName(x.Name) end, root.Position, math.huge)
+			local filter = function(x) return not isBossName(x.Name) end
+			V.magnetFilter = filter
+			local m = findMob(filter, root.Position, math.huge)
 			if m then
 				anchorMob = m
 				anchorPos = m.HumanoidRootPart.Position
+				pull(anchorMob, anchorPos)
+				mobMagnet(anchorPos, anchorMob, filter, MAGNET_MAX_MOBS)
 				hover(root, CFrame.new(anchorPos + Vector3.new(0, HEIGHT + 8, 0)))
 				setStatus("ObsFarm", cleanName(m.Name))
 			else
@@ -1296,11 +1362,15 @@ return function(ctx)
 			end
 		elseif activeMode and activeMode:find("^Mastery") then
 			local kind = activeMode:gsub("^Mastery", "")
+			local filter = function(x) return not isBossName(x.Name) end
+			V.magnetFilter = filter
 			local tool = findToolByKind(kind)
-			local m = findMob(function(x) return not isBossName(x.Name) end, root.Position, math.huge)
+			local m = findMob(filter, root.Position, math.huge)
 			if tool and m then
 				anchorMob = m
 				anchorPos = m.HumanoidRootPart.Position
+				pull(anchorMob, anchorPos)
+				mobMagnet(anchorPos, anchorMob, filter, MAGNET_MAX_MOBS)
 				if hover(root, CFrame.new(anchorPos + Vector3.new(0, HEIGHT, 0))) then
 					equipSpecificTool(tool)
 					V.click(tool)
@@ -1368,7 +1438,7 @@ return function(ctx)
 	ctx.farm = {
 		getSea = getSea, getParts = getParts, cleanName = cleanName, isBossName = isBossName,
 		nameIn = nameIn, isTarget = isTarget, findMob = findMob, findSpots = findSpots,
-		hover = hover, engage = engage, leaveCombat = leaveCombat, setStatus = setStatus,
+		hover = hover, engage = engage, mobMagnet = mobMagnet, leaveCombat = leaveCombat, setStatus = setStatus,
 		equipWeapon = equipWeapon, equipSpecificTool = equipSpecificTool, findToolByKind = findToolByKind,
 		setMode = setMode, modeCallback = modeCallback, shown = shown,
 		setWaitHeight = function(h) if type(h) == "number" and h >= 0 then WAIT_HEIGHT = h end end,
@@ -1376,6 +1446,12 @@ return function(ctx)
 	}
 
 	ui.createCycle(farmPage, "Farm Weapon", WEAPON.Order, 0, function(kind) V.weapon = kind end)
+	ui.createToggle(farmPage, "MobMagnet", "Mob Magnet (Gom quái)", 0.5, function(on)
+		V.mobMagnetEnabled = on
+		ui.setFeature("Mob Magnet (Gom quái)", on)
+		if not on then releaseMobs() end
+	end)
+	ui.setToggleState("MobMagnet", true, true)
 	ui.createToggle(farmPage, "Level", MODE_LABEL.Level, 1, modeCallback("Level"))
 	ui.createSection(farmPage, "Bone", 2)
 	ui.createToggle(farmPage, "Bone", MODE_LABEL.Bone, 4, modeCallback("Bone"))
