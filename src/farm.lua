@@ -124,7 +124,7 @@ return function(ctx)
 		},
 		[2] = {
 			entry(1425, "ForgottenQuest", 1, "Sea Soldier", FORGOTTEN_NPC, Vector3.new(-3032.2, 70, -9779.6), 5),
-			entry(1450, "ForgottenQuest", 2, "Water Fighter", FORGOTTEN_NPC, FORGOTTEN_SPOT, 5),
+			entry(1450, "ForgottenQuest", 2, "Water Fighter", FORGOTTEN_NPC, FORGOTTEN_SPOT, 8),
 		},
 		[3] = {
 			entry(2525, "TikiQuest2", 2, "Isle Champion", Vector3.new(-16541, 54.8, 1051.5), nil, 5),
@@ -237,6 +237,14 @@ return function(ctx)
 	local function namesFor(mob)
 		local names = { mob }
 		for _, alias in ipairs(MobAlias[mob] or {}) do table.insert(names, alias) end
+		for canonical, aliases in pairs(MobAlias) do
+			for _, alias in ipairs(aliases) do
+				if string.lower(alias) == string.lower(mob) then
+					table.insert(names, canonical)
+					break
+				end
+			end
+		end
 		return names
 	end
 	local function nameIn(rawName, targetNames)
@@ -279,6 +287,11 @@ return function(ctx)
 		if done and need then return tonumber(done), tonumber(need) end
 		return nil, nil
 	end
+	local function parseQuestMobName(text)
+		local raw = text:match("Đánh%s+bại%s+%d+%s+([^\n%(]+)") or text:match("Defeat%s+%d+%s+([^\n%(]+)")
+		if raw then return cleanName(raw) end
+		return nil
+	end
 	local function alive(m)
 		if not (m and m.Parent) then return false end
 		local hum = m:FindFirstChildOfClass("Humanoid")
@@ -309,6 +322,14 @@ return function(ctx)
 		local spawns = origin and origin:FindFirstChild("EnemySpawns")
 		for _, s in ipairs(spawns and spawns:GetChildren() or {}) do
 			if s:IsA("PVInstance") and isTarget(s.Name, names) then table.insert(spots, s:GetPivot().Position) end
+		end
+		if #spots == 0 then
+			local folder = workspace:FindFirstChild("Enemies")
+			for _, m in ipairs(folder and folder:GetChildren() or {}) do
+				if m:IsA("Model") and isTarget(m.Name, names) and m:FindFirstChild("HumanoidRootPart") then
+					table.insert(spots, m.HumanoidRootPart.Position)
+				end
+			end
 		end
 		if #spots == 0 then
 			for _, m in ipairs(RS:GetChildren()) do
@@ -710,7 +731,7 @@ return function(ctx)
 		return true
 	end
 
-	local function engage(root, accept, spots, label)
+	local function engage(root, accept, spots, label, allowFarMob)
 		if extraMob and not alive(extraMob) then kills += 1 extraMob = nil end
 		if anchorMob and not alive(anchorMob) then
 			kills += 1
@@ -741,10 +762,10 @@ return function(ctx)
 		end
 		spotPos, spotSince, safeWaitPos = nil, nil, anchorMob.HumanoidRootPart.Position
 		local p = anchorMob.HumanoidRootPart.Position
-		if dest and #spots > 0 and not V.isBoss(anchorMob.Name) then
+		if not allowFarMob and dest and #spots > 0 and not V.isBoss(anchorMob.Name) then
 			local near = false
 			for _, s in ipairs(spots) do
-				if (p - s).Magnitude < 350 then near = true break end
+				if (p - s).Magnitude < 900 then near = true break end
 			end
 			if not near then
 				gatherModule.releaseMob(anchorMob)
@@ -1213,9 +1234,9 @@ return function(ctx)
 		local main = pg and pg:FindFirstChild("Main")
 		local qFrame = main and main:FindFirstChild("Quest")
 		if not (qFrame and qFrame:IsA("GuiObject") and shown(qFrame, pg)) then
-			return false, false, nil, nil
+			return false, false, nil, nil, nil
 		end
-		local done, qDone, qNeed = false, nil, nil
+		local done, qDone, qNeed, qMob = false, nil, nil, nil
 		for _, obj in ipairs(qFrame:GetDescendants()) do
 			if obj:IsA("TextLabel") and obj.Text and obj.Text ~= "" then
 				local cur, need = parseCounter(obj.Text)
@@ -1223,13 +1244,16 @@ return function(ctx)
 					qDone, qNeed = cur, need
 					if cur >= need then done = true end
 				end
+				if not qMob then
+					qMob = parseQuestMobName(obj.Text)
+				end
 				local low = string.lower(obj.Text)
 				if counterDone(obj.Text) or low:find("completed", 1, true) or low:find("hoàn thành", 1, true) then
 					done = true
 				end
 			end
 		end
-		return true, done, qDone, qNeed
+		return true, done, qDone, qNeed, qMob
 	end
 
 	local function getQuest()
@@ -1291,7 +1315,7 @@ return function(ctx)
 		for m in pairs(trackedAliveSet) do
 			if not currentAlive[m] then
 				trackedAliveSet[m] = nil
-				if lockedQuest then
+				if lockedQuest and not lockedQuest.HasGuiCounter then
 					lockedQuest.KillCount = math.min(lockedQuest.NeedCount or 5, (lockedQuest.KillCount or 0) + 1)
 				end
 			end
@@ -1307,7 +1331,7 @@ return function(ctx)
 
 	local function stepLevel(root, token)
 		local now = os.clock()
-		local visible, guiDone, guiCur, guiNeed = readQuestGui()
+		local visible, guiDone, guiCur, guiNeed, guiMob = readQuestGui()
 		local fetched = getQuest()
 
 		if levelState == LEVEL_STATES.CHECK_QUEST then
@@ -1317,11 +1341,12 @@ return function(ctx)
 				lockedQuest = {
 					QuestName = currentQuest.QuestName,
 					LevelQuest = currentQuest.LevelQuest,
-					MobName = currentQuest.MobName,
+					MobName = guiMob or currentQuest.MobName,
 					CFrameQuest = currentQuest.CFrameQuest,
 					CFrameMob = currentQuest.CFrameMob,
 					NeedCount = guiNeed or currentQuest.NeedCount or 5,
 					KillCount = guiCur or 0,
+					HasGuiCounter = guiCur ~= nil,
 					Completed = false,
 				}
 				questLockedKey = questKey(lockedQuest)
@@ -1365,6 +1390,7 @@ return function(ctx)
 							CFrameMob = targetQ.CFrameMob,
 							NeedCount = targetQ.NeedCount or 5,
 							KillCount = 0,
+							HasGuiCounter = false,
 							Completed = false,
 						}
 						questLockedKey = questKey(lockedQuest)
@@ -1388,19 +1414,26 @@ return function(ctx)
 			return
 		end
 
+		if guiMob and guiMob ~= "" then
+			lockedQuest.MobName = guiMob
+		end
+
 		local mobFilter = function(m) return isTarget(m.Name, namesFor(lockedQuest.MobName)) end
 		syncTrackedKills(mobFilter)
 
 		if visible then
 			questEverSeen = true
 			if guiNeed then lockedQuest.NeedCount = guiNeed end
-			if guiCur then lockedQuest.KillCount = math.max(lockedQuest.KillCount or 0, guiCur) end
+			if guiCur ~= nil then
+				lockedQuest.HasGuiCounter = true
+				lockedQuest.KillCount = guiCur
+			end
 			if guiDone then
 				lockedQuest.Completed = true
 				setLevelState(LEVEL_STATES.VERIFY_QUEST_COMPLETE)
 				return
 			end
-		elseif questEverSeen and (lockedQuest.KillCount or 0) >= (lockedQuest.NeedCount or 5) then
+		elseif questEverSeen and not lockedQuest.HasGuiCounter and (lockedQuest.KillCount or 0) >= (lockedQuest.NeedCount or 5) then
 			lockedQuest.Completed = true
 			setLevelState(LEVEL_STATES.VERIFY_QUEST_COMPLETE)
 			return
@@ -1424,12 +1457,8 @@ return function(ctx)
 		end
 
 		local spots = findSpots(namesFor(lockedQuest.MobName))
-		if lockedQuest.CFrameMob then
-			local valid = {}
-			for _, s in ipairs(spots) do
-				if (s - lockedQuest.CFrameMob.Position).Magnitude < 900 then table.insert(valid, s) end
-			end
-			spots = #valid > 0 and valid or { lockedQuest.CFrameMob.Position }
+		if #spots == 0 and lockedQuest.CFrameMob then
+			spots = { lockedQuest.CFrameMob.Position }
 		end
 
 		if levelState == LEVEL_STATES.FIND_MONSTERS then
@@ -1438,10 +1467,10 @@ return function(ctx)
 				anchorMob, anchorPos = m, m.HumanoidRootPart.Position
 				setLevelState(V.gatherEnabled and LEVEL_STATES.GATHER_MONSTERS or LEVEL_STATES.ATTACK_MONSTERS)
 			else
-				engage(root, mobFilter, spots, lockedQuest.MobName)
+				engage(root, mobFilter, spots, lockedQuest.MobName, true)
 			end
 		elseif levelState == LEVEL_STATES.GATHER_MONSTERS then
-			local mob = engage(root, mobFilter, spots, lockedQuest.MobName)
+			local mob = engage(root, mobFilter, spots, lockedQuest.MobName, true)
 			if mob and anchorPos then
 				gatherModule.update(anchorPos, mob, mobFilter)
 				if #gatherModule.activeList > 0 or not V.gatherEnabled then
@@ -1449,10 +1478,10 @@ return function(ctx)
 				end
 			end
 		elseif levelState == LEVEL_STATES.ATTACK_MONSTERS then
-			engage(root, mobFilter, spots, lockedQuest.MobName)
+			engage(root, mobFilter, spots, lockedQuest.MobName, true)
 			setLevelState(LEVEL_STATES.CHECK_KILL_PROGRESS)
 		elseif levelState == LEVEL_STATES.CHECK_KILL_PROGRESS then
-			engage(root, mobFilter, spots, lockedQuest.MobName)
+			engage(root, mobFilter, spots, lockedQuest.MobName, true)
 			setStatus(
 				"FarmLevel",
 				string.format("%s (%d/%d)", cleanName(lockedQuest.MobName), lockedQuest.KillCount or 0, lockedQuest.NeedCount or 5)
