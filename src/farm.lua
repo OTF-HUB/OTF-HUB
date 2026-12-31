@@ -27,6 +27,7 @@ return function(ctx)
 	local DONE_DEBOUNCE = 0.6
 	local START_COOLDOWN = 1.6
 	local START_TIMEOUT = 8
+	local QUEST_CONFIRM_TIMEOUT = 4.0
 	local BLIND_TIMEOUT = 150
 	local SPOT_DWELL = 4
 	local BV_NAME = "OTF_LockBV"
@@ -155,6 +156,7 @@ return function(ctx)
 	local questCompletedKey, questHoldUntil = nil, 0
 	local lastStart, questSentAt, questSentKey, acceptedAt, kills = 0, 0, nil, 0, 0
 	local verifyStartedAt, questAcceptPending, questAcceptSentAt = 0, false, 0
+	local questConfirmedAt = 0
 	local trackedAliveSet = {}
 	local startOk, questActive, guiWorks = false, false, false
 	local questSrc, lastErr, stateName = "-", "-", "Idle"
@@ -341,7 +343,12 @@ return function(ctx)
 		return spots
 	end
 
-	-- ================== MODULE GOM QUÁI (TÁCH BIỆT) ==================
+	-- ================== MODULE GOM QUÁI (TÁCH BIỆT, CHỈ DÒ ĐÚNG TÊN QUÁI NHIỆM VỤ) ==================
+	function gatherModule.isQuestMob(mob, questMobName)
+		if not mob or type(questMobName) ~= "string" or questMobName == "" then return false end
+		return isTarget(mob.Name, namesFor(questMobName))
+	end
+
 	function gatherModule.releaseMob(mob)
 		local rec = gatherModule.records[mob]
 		if not rec then return end
@@ -415,8 +422,13 @@ return function(ctx)
 		return ok and gatherModule.records[mob] ~= nil
 	end
 
-	function gatherModule.update(centerPos, anchor, accept)
-		if not V.gatherEnabled or V.dry() or not centerPos or not alive(anchor) then
+	function gatherModule.update(centerPos, anchor, accept, questMobName)
+		local questMob = questMobName or (lockedQuest and lockedQuest.MobName)
+		if not V.gatherEnabled or V.dry() or not centerPos or not alive(anchor) or not questMob or questMob == "" then
+			gatherModule.cleanup()
+			return
+		end
+		if not gatherModule.isQuestMob(anchor, questMob) then
 			gatherModule.cleanup()
 			return
 		end
@@ -429,7 +441,7 @@ return function(ctx)
 
 		local candidates = {}
 		for _, m in ipairs(folder:GetChildren()) do
-			if m ~= anchor and alive(m) and accept(m) then
+			if m ~= anchor and alive(m) and gatherModule.isQuestMob(m, questMob) and (not accept or accept(m)) then
 				local dist = (m.HumanoidRootPart.Position - centerPos).Magnitude
 				if dist <= GATHER_RADIUS then
 					table.insert(candidates, { mob = m, dist = dist })
@@ -452,7 +464,7 @@ return function(ctx)
 		end
 
 		for mob in pairs(gatherModule.records) do
-			if not keep[mob] or not alive(mob) then
+			if not keep[mob] or not alive(mob) or not gatherModule.isQuestMob(mob, questMob) then
 				gatherModule.releaseMob(mob)
 			end
 		end
@@ -618,6 +630,9 @@ return function(ctx)
 
 	local function fastAttack()
 		if not activeMode or V.dry() then return end
+		if activeMode == "Level" and (not lockedQuest or levelState == LEVEL_STATES.CHECK_QUEST or levelState == LEVEL_STATES.ACCEPT_QUEST or levelState == LEVEL_STATES.RETURN_TO_QUEST_NPC or levelState == LEVEL_STATES.ACCEPT_NEXT_QUEST or levelState == LEVEL_STATES.VERIFY_QUEST_COMPLETE) then
+			return
+		end
 		local now = os.clock()
 		if now < (V.nextAttackAt or 0) then return end
 		local _, _, root = getParts()
@@ -731,7 +746,7 @@ return function(ctx)
 		return true
 	end
 
-	local function engage(root, accept, spots, label, allowFarMob)
+	local function engage(root, accept, spots, label, allowFarMob, questMobName)
 		if extraMob and not alive(extraMob) then kills += 1 extraMob = nil end
 		if anchorMob and not alive(anchorMob) then
 			kills += 1
@@ -774,7 +789,7 @@ return function(ctx)
 			end
 		end
 		if V.isBoss(anchorMob.Name) or (p - anchorPos).Magnitude > 30 then anchorPos = p end
-		gatherModule.update(anchorPos, anchorMob, accept)
+		gatherModule.update(anchorPos, anchorMob, accept, questMobName)
 		local there = hover(root, CFrame.new(anchorPos + Vector3.new(0, HEIGHT, 0)))
 		setStatus(there and "HoverFarm" or "MoveMob", cleanName(anchorMob.Name))
 		return anchorMob
@@ -1326,6 +1341,8 @@ return function(ctx)
 		levelState = nextState
 		if nextState == LEVEL_STATES.VERIFY_QUEST_COMPLETE then
 			verifyStartedAt = os.clock()
+		elseif nextState == LEVEL_STATES.CHECK_QUEST or nextState == LEVEL_STATES.ACCEPT_QUEST or nextState == LEVEL_STATES.RETURN_TO_QUEST_NPC or nextState == LEVEL_STATES.ACCEPT_NEXT_QUEST then
+			leaveCombat()
 		end
 	end
 
@@ -1335,6 +1352,7 @@ return function(ctx)
 		local fetched = getQuest()
 
 		if levelState == LEVEL_STATES.CHECK_QUEST then
+			leaveCombat()
 			currentQuest = fetched or currentQuest
 			if not currentQuest then setStatus("Idle", "chờ quest") return end
 			if visible and not guiDone then
@@ -1351,8 +1369,11 @@ return function(ctx)
 				}
 				questLockedKey = questKey(lockedQuest)
 				questEverSeen = true
+				questConfirmedAt = now
 				setLevelState(LEVEL_STATES.FIND_MONSTERS)
 			else
+				lockedQuest = nil
+				questLockedKey = nil
 				setLevelState(LEVEL_STATES.ACCEPT_QUEST)
 			end
 			return
@@ -1360,7 +1381,11 @@ return function(ctx)
 
 		if levelState == LEVEL_STATES.ACCEPT_QUEST or levelState == LEVEL_STATES.RETURN_TO_QUEST_NPC or levelState == LEVEL_STATES.ACCEPT_NEXT_QUEST then
 			local targetQ = (levelState == LEVEL_STATES.ACCEPT_NEXT_QUEST and fetched) or lockedQuest or fetched or currentQuest
-			if not targetQ then setStatus("Idle", "chờ quest") return end
+			if not targetQ then
+				leaveCombat()
+				setStatus("Idle", "chờ quest")
+				return
+			end
 			currentQuest = targetQ
 			leaveCombat()
 
@@ -1396,10 +1421,14 @@ return function(ctx)
 						questLockedKey = questKey(lockedQuest)
 						table.clear(trackedAliveSet)
 						questEverSeen = false
+						questConfirmedAt = 0
+						acceptedAt = os.clock()
 						anchorCFrame = nil
 						clearForces(root)
 						setLevelState(LEVEL_STATES.FIND_MONSTERS)
 					else
+						lockedQuest = nil
+						questLockedKey = nil
 						questSentAt = 0
 						questSentKey = nil
 					end
@@ -1409,20 +1438,19 @@ return function(ctx)
 			return
 		end
 
-		if not lockedQuest then
-			setLevelState(LEVEL_STATES.CHECK_QUEST)
+		-- Bắt buộc phải có nhiệm vụ mới được farm
+		if not lockedQuest or not lockedQuest.MobName or lockedQuest.MobName == "" then
+			leaveCombat()
+			setLevelState(LEVEL_STATES.ACCEPT_QUEST)
 			return
 		end
 
-		if guiMob and guiMob ~= "" then
-			lockedQuest.MobName = guiMob
-		end
-
-		local mobFilter = function(m) return isTarget(m.Name, namesFor(lockedQuest.MobName)) end
-		syncTrackedKills(mobFilter)
-
 		if visible then
 			questEverSeen = true
+			questConfirmedAt = now
+			if guiMob and guiMob ~= "" then
+				lockedQuest.MobName = guiMob
+			end
 			if guiNeed then lockedQuest.NeedCount = guiNeed end
 			if guiCur ~= nil then
 				lockedQuest.HasGuiCounter = true
@@ -1433,13 +1461,27 @@ return function(ctx)
 				setLevelState(LEVEL_STATES.VERIFY_QUEST_COMPLETE)
 				return
 			end
-		elseif questEverSeen and not lockedQuest.HasGuiCounter and (lockedQuest.KillCount or 0) >= (lockedQuest.NeedCount or 5) then
-			lockedQuest.Completed = true
-			setLevelState(LEVEL_STATES.VERIFY_QUEST_COMPLETE)
-			return
+		else
+			if not questEverSeen and acceptedAt > 0 and (now - acceptedAt) > QUEST_CONFIRM_TIMEOUT then
+				-- Chưa xác nhận được quest trên GUI -> không farm, quay lại nhận quest
+				leaveCombat()
+				lockedQuest = nil
+				questLockedKey = nil
+				setLevelState(LEVEL_STATES.ACCEPT_QUEST)
+				return
+			end
+			if questEverSeen and not lockedQuest.HasGuiCounter and (lockedQuest.KillCount or 0) >= (lockedQuest.NeedCount or 5) then
+				lockedQuest.Completed = true
+				setLevelState(LEVEL_STATES.VERIFY_QUEST_COMPLETE)
+				return
+			end
 		end
 
+		local mobFilter = function(m) return gatherModule.isQuestMob(m, lockedQuest.MobName) end
+		syncTrackedKills(mobFilter)
+
 		if levelState == LEVEL_STATES.VERIFY_QUEST_COMPLETE then
+			leaveCombat()
 			if visible and not guiDone then
 				lockedQuest.Completed = false
 				setLevelState(LEVEL_STATES.ATTACK_MONSTERS)
@@ -1449,10 +1491,12 @@ return function(ctx)
 				questCompletedAt = now
 				questCompletedKey = questKey(lockedQuest)
 				questHoldUntil = now + DONE_DEBOUNCE
-				leaveCombat()
+				lockedQuest = nil
+				questLockedKey = nil
+				questEverSeen = false
 				setLevelState(LEVEL_STATES.RETURN_TO_QUEST_NPC)
 			end
-			setStatus(LEVEL_STATES.VERIFY_QUEST_COMPLETE, lockedQuest.QuestName)
+			setStatus(LEVEL_STATES.VERIFY_QUEST_COMPLETE, currentQuest and currentQuest.QuestName or "Quest")
 			return
 		end
 
@@ -1467,21 +1511,21 @@ return function(ctx)
 				anchorMob, anchorPos = m, m.HumanoidRootPart.Position
 				setLevelState(V.gatherEnabled and LEVEL_STATES.GATHER_MONSTERS or LEVEL_STATES.ATTACK_MONSTERS)
 			else
-				engage(root, mobFilter, spots, lockedQuest.MobName, true)
+				engage(root, mobFilter, spots, lockedQuest.MobName, true, lockedQuest.MobName)
 			end
 		elseif levelState == LEVEL_STATES.GATHER_MONSTERS then
-			local mob = engage(root, mobFilter, spots, lockedQuest.MobName, true)
+			local mob = engage(root, mobFilter, spots, lockedQuest.MobName, true, lockedQuest.MobName)
 			if mob and anchorPos then
-				gatherModule.update(anchorPos, mob, mobFilter)
+				gatherModule.update(anchorPos, mob, mobFilter, lockedQuest.MobName)
 				if #gatherModule.activeList > 0 or not V.gatherEnabled then
 					setLevelState(LEVEL_STATES.ATTACK_MONSTERS)
 				end
 			end
 		elseif levelState == LEVEL_STATES.ATTACK_MONSTERS then
-			engage(root, mobFilter, spots, lockedQuest.MobName, true)
+			engage(root, mobFilter, spots, lockedQuest.MobName, true, lockedQuest.MobName)
 			setLevelState(LEVEL_STATES.CHECK_KILL_PROGRESS)
 		elseif levelState == LEVEL_STATES.CHECK_KILL_PROGRESS then
-			engage(root, mobFilter, spots, lockedQuest.MobName, true)
+			engage(root, mobFilter, spots, lockedQuest.MobName, true, lockedQuest.MobName)
 			setStatus(
 				"FarmLevel",
 				string.format("%s (%d/%d)", cleanName(lockedQuest.MobName), lockedQuest.KillCount or 0, lockedQuest.NeedCount or 5)
@@ -1627,7 +1671,7 @@ return function(ctx)
 		questLockedKey, questEverSeen, questCompletedAt = nil, false, 0
 		questCompletedKey, questHoldUntil = nil, 0
 		currentQuest, lockedQuest = nil, nil
-		questAcceptPending, questAcceptSentAt = false, 0
+		questAcceptPending, questAcceptSentAt, questConfirmedAt = false, 0, 0
 		table.clear(trackedAliveSet)
 		levelState = LEVEL_STATES.CHECK_QUEST
 		if mode and V.stopTele then V.stopTele() end
