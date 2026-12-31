@@ -143,6 +143,17 @@ return function(ctx)
 	local spotList, spotAt, spotIndex, spotSince = {}, 0, 1, nil
 	local lastAttackAt, lastEquipAt = 0, 0
 
+	-- Queue & adaptive burst state cho fast attack
+	local hitQueue, hitQueuedSet = {}, {}
+	local adaptiveDelay = ATTACK_DELAY
+	local lastHitSentAt = 0
+
+	local function clearHitQueue()
+		table.clear(hitQueue)
+		table.clear(hitQueuedSet)
+		adaptiveDelay = ATTACK_DELAY
+	end
+
 	local RACE_STATES = {
 		CHECK_RACE = "CHECK_RACE",
 		CHECK_REQUIREMENTS = "CHECK_REQUIREMENTS",
@@ -357,7 +368,6 @@ return function(ctx)
 		return state
 	end
 
-	-- Mob Magnet: gom toàn bộ quái hợp lệ quanh centerPos cho mọi mode farm
 	local function mobMagnet(centerPos, anchor, filter, maxCount)
 		if not V.mobMagnetEnabled or V.dry() or not centerPos then
 			table.clear(magnetList)
@@ -446,35 +456,85 @@ return function(ctx)
 
 	function V.click(tool)
 		pcall(function() tool:Activate() end)
-		pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton1(Vector2.new()) end)
+		local now = os.clock()
+		if now - (V.lastVuAt or 0) >= 0.18 then
+			V.lastVuAt = now
+			pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton1(Vector2.new()) end)
+		end
 	end
+
+	local function enqueueHits(primaryPart, others)
+		if primaryPart and primaryPart.Parent and not hitQueuedSet[primaryPart] then
+			hitQueuedSet[primaryPart] = true
+			table.insert(hitQueue, primaryPart)
+		end
+		for _, entry in ipairs(others or {}) do
+			local model = entry[1]
+			local part = entry[2] or (model and model:FindFirstChild("HumanoidRootPart"))
+			if part and part.Parent and not hitQueuedSet[part] and #hitQueue < (ATTACK_MAX_EXTRA + 2) then
+				hitQueuedSet[part] = true
+				table.insert(hitQueue, part)
+			end
+		end
+	end
+
 	function V.sendHits(part, others)
+		enqueueHits(part, others)
+		local now = os.clock()
+		if now - lastHitSentAt < math.max(0.035, adaptiveDelay * 0.8) then return end
+		if #hitQueue == 0 then return end
+
+		local net = RS:FindFirstChild("Modules") and RS.Modules:FindFirstChild("Net")
+		if not net then return end
+
+		local mainPart = table.remove(hitQueue, 1)
+		hitQueuedSet[mainPart] = nil
+		if not (mainPart and mainPart.Parent) then return end
+
+		local batch = {}
+		for i = #hitQueue, 1, -1 do
+			local p = hitQueue[i]
+			hitQueuedSet[p] = nil
+			hitQueue[i] = nil
+			if p and p.Parent and p ~= mainPart then
+				local model = p.Parent
+				if model:IsA("Model") then
+					table.insert(batch, { model, p })
+				end
+			end
+			if #batch >= ATTACK_MAX_EXTRA then break end
+		end
+		table.clear(hitQueue)
+
+		lastHitSentAt = now
 		pcall(function()
-			local net = RS.Modules.Net
-			net["RE/RegisterAttack"]:FireServer(ATTACK_DELAY)
+			local atkRemote = net:FindFirstChild("RE/RegisterAttack")
+			if atkRemote then atkRemote:FireServer(adaptiveDelay) end
+
 			if not V.hitSender or V.hitChar ~= player.Character then
 				local okEnv, send = pcall(function() return getrenv()._G.SendHitsToServer end)
 				V.hitSender = (okEnv and type(send) == "function") and send or nil
 				V.hitChar = player.Character
 			end
-			local send = V.hitSender
-			if not send then
-				net["RE/RegisterHit"]:FireServer(part, others)
-				return
-			end
-			if V.hitBusyAt and os.clock() - V.hitBusyAt < 0.14 then return end
-			V.hitBusyAt = os.clock()
-			task.spawn(function()
-				local ok, err = pcall(send, part, others)
-				V.hitBusyAt = nil
+
+			if V.hitSender then
+				local ok, err = pcall(V.hitSender, mainPart, batch)
 				if not ok then
 					V.hitSender = nil
-					pcall(function() net["RE/RegisterHit"]:FireServer(part, others) end)
+					local hitRemote = net:FindFirstChild("RE/RegisterHit")
+					if hitRemote then hitRemote:FireServer(mainPart, batch) end
+					adaptiveDelay = math.min(0.14, adaptiveDelay + 0.015)
 					V.report("SendHits", false, err)
+				else
+					adaptiveDelay = math.max(ATTACK_DELAY, adaptiveDelay - 0.005)
 				end
-			end)
+			else
+				local hitRemote = net:FindFirstChild("RE/RegisterHit")
+				if hitRemote then hitRemote:FireServer(mainPart, batch) end
+			end
 		end)
 	end
+
 	local function fastAttack()
 		if not activeMode or V.dry() then return end
 		local now = os.clock()
@@ -482,13 +542,11 @@ return function(ctx)
 		local _, _, root = getParts()
 		if not root then return end
 
-		local kindOverride = nil
-		if activeMode and activeMode:find("^Mastery") then
-			kindOverride = activeMode:gsub("^Mastery", "")
-		end
-
+		local kindOverride = activeMode:find("^Mastery") and activeMode:gsub("^Mastery", "") or nil
 		local target = alive(anchorMob) and anchorMob or findMob(function() return true end, root.Position, 160)
-		if not target or (target.HumanoidRootPart.Position - root.Position).Magnitude > 160 then return end
+		if not target then return end
+		local tRoot = target:FindFirstChild("HumanoidRootPart")
+		if not tRoot or (tRoot.Position - root.Position).Magnitude > 160 then return end
 
 		local tool, kind
 		if kindOverride then
@@ -500,31 +558,32 @@ return function(ctx)
 		if not tool then return end
 
 		lastAttackAt = now
-		V.nextAttackAt = math.max((V.nextAttackAt or now) + ATTACK_DELAY, now)
+		V.nextAttackAt = now + adaptiveDelay
 		V.click(tool)
 		if kind ~= "Melee" and kind ~= "Sword" then return end
 
 		local others = {}
+		local added = 0
 		for _, m in ipairs(magnetList) do
 			if m ~= target and alive(m) then
 				table.insert(others, { m, m.HumanoidRootPart })
-				if #others >= ATTACK_MAX_EXTRA then break end
+				added += 1
+				if added >= ATTACK_MAX_EXTRA then break end
 			end
 		end
-		if alive(extraMob) and extraMob ~= target and #others < ATTACK_MAX_EXTRA then
-			table.insert(others, { extraMob, extraMob.HumanoidRootPart })
-		end
-		local folder = workspace:FindFirstChild("Enemies")
-		if folder and #others < ATTACK_MAX_EXTRA then
-			for _, m in ipairs(folder:GetChildren()) do
-				if m ~= target and alive(m) and (m.HumanoidRootPart.Position - root.Position).Magnitude <= 120 then
-					table.insert(others, { m, m.HumanoidRootPart })
-					if #others >= ATTACK_MAX_EXTRA then break end
+		if added < ATTACK_MAX_EXTRA then
+			local folder = workspace:FindFirstChild("Enemies")
+			if folder then
+				for _, m in ipairs(folder:GetChildren()) do
+					if m ~= target and alive(m) and (m.HumanoidRootPart.Position - root.Position).Magnitude <= 110 then
+						table.insert(others, { m, m.HumanoidRootPart })
+						added += 1
+						if added >= ATTACK_MAX_EXTRA then break end
+					end
 				end
 			end
 		end
-		local hitPart = target:FindFirstChild("HumanoidRootPart") or target:FindFirstChild("Head")
-		if hitPart then V.sendHits(hitPart, others) end
+		V.sendHits(tRoot, others)
 	end
 
 	local function cancelTween() if activeTween then activeTween:Cancel() end activeTween, tweenGoal = nil, nil end
@@ -584,7 +643,6 @@ return function(ctx)
 	local function resetCombat() anchorCFrame, spotPos, spotSince, anchorMob, anchorPos, extraMob, safeWaitPos = nil, nil, nil, nil, nil, nil, nil V.magnetFilter = nil releaseMobs() end
 	local function leaveCombat() if anchorMob or extraMob or #magnetList > 0 then resetCombat() end end
 
-	-- Đứng yên ở độ cao WAIT_HEIGHT phía trên khu vực farm
 	local function highWaitGoal(root, basePos)
 		local center = safeWaitPos or basePos or root.Position
 		safeWaitPos = center
@@ -1303,7 +1361,7 @@ return function(ctx)
 	end
 
 	local function cleanup()
-		resetMove() resetCombat()
+		resetMove() resetCombat() clearHitQueue()
 		local _, _, root = getParts()
 		V.stopAura(root)
 		spotList, spotAt, spotIndex = {}, 0, 1
