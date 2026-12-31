@@ -359,8 +359,8 @@ return function(ctx)
 			hum.WalkSpeed, hum.JumpPower, hrp.CanCollide = 0, 0, false
 			local bp = hrp:FindFirstChild("OTF_Pull") or ui.make("BodyPosition", { Name = "OTF_Pull", MaxForce = Vector3.new(1e5, 1e5, 1e5), P = 3e4, D = 1.2e3 }, hrp)
 			bp.Position = pos
-			if (hrp.Position - pos).Magnitude > 14 then
-				hrp.CFrame = CFrame.new(pos)
+			if (hrp.Position - pos).Magnitude > 22 then
+				hrp.CFrame = hrp.CFrame:Lerp(CFrame.new(pos), 0.5)
 			end
 			hrp.AssemblyLinearVelocity = Vector3.zero
 			state = (not isnetworkowner or isnetworkowner(hrp)) and "held" or "local-only"
@@ -440,12 +440,14 @@ return function(ctx)
 			local _, hum, root = getParts()
 			if not root then return end
 			if hum and hum.Sit then hum.Sit = false end
-			if (root.Position - anchorCFrame.Position).Magnitude > 450 then anchorCFrame = nil clearForces(root) return end
+			if (root.Position - anchorCFrame.Position).Magnitude > 500 then anchorCFrame = nil clearForces(root) return end
 			lockVelocity(root)
-			if (root.Position - anchorCFrame.Position).Magnitude > LOCK_DRIFT or root.CFrame.LookVector:Dot(anchorCFrame.LookVector) < 0.85 or root.CFrame.UpVector.Y < 0.9 then
-				root.CFrame = anchorCFrame
+			local posDiff = (root.Position - anchorCFrame.Position).Magnitude
+			if posDiff > math.max(LOCK_DRIFT, 9) and posDiff < 120 then
+				root.CFrame = root.CFrame:Lerp(anchorCFrame, 0.45)
 			end
-			if anchorPos and not V.dry() then
+			if anchorPos and not V.dry() and (os.clock() - (V.lastMagnetBeat or 0)) >= 0.08 then
+				V.lastMagnetBeat = os.clock()
 				if alive(anchorMob) then
 					pull(anchorMob, anchorPos)
 				end
@@ -591,21 +593,21 @@ return function(ctx)
 	local function moveTo(root, goal)
 		local now = os.clock()
 		local dist = (root.Position - goal.Position).Magnitude
-		local dt = math.min(now - lastStep, 0.1)
+		local dt = math.min(now - (lastStep > 0 and (now - lastStep) or 0.05), 0.1)
 		lastStep = now
 		lockVelocity(root)
 
-		if dist <= ARRIVE_DIST then
+		if dist <= math.max(ARRIVE_DIST, 16) then
 			cancelTween()
 			lastDist, progressGoal, fallbackUntil = nil, nil, 0
 			return true
 		end
 
-		if not progressGoal or (progressGoal - goal.Position).Magnitude > 30 then
+		if not progressGoal or (progressGoal - goal.Position).Magnitude > 35 then
 			lastDist, lastCheck, fallbackUntil, progressGoal = dist, now, 0, goal.Position
-		elseif now - lastCheck > 2.0 then
+		elseif now - lastCheck > 2.2 then
 			if lastDist - dist < 14 then
-				fallbackUntil = now + 2.5
+				fallbackUntil = now + 2.2
 			end
 			lastDist, lastCheck = dist, now
 		end
@@ -614,13 +616,13 @@ return function(ctx)
 			cancelTween()
 			local step = math.min(dist, SPEED * dt)
 			local dir = (goal.Position - root.Position).Unit
-			root.CFrame = CFrame.new(root.Position + dir * step) * goal.Rotation
+			root.CFrame = CFrame.new(root.Position + dir * step)
 			return false
 		end
 
-		if not activeTween or V.tweenRoot ~= root or activeTween.PlaybackState ~= Enum.PlaybackState.Playing or (tweenGoal.Position - goal.Position).Magnitude > 14 then
+		if not activeTween or V.tweenRoot ~= root or activeTween.PlaybackState ~= Enum.PlaybackState.Playing or (tweenGoal.Position - goal.Position).Magnitude > 18 then
 			cancelTween()
-			local dur = math.max(dist / SPEED, 0.08)
+			local dur = math.max(dist / SPEED, 0.1)
 			activeTween = ui.tween(root, dur, { CFrame = goal }, Enum.EasingStyle.Linear)
 			tweenGoal, V.tweenRoot = goal, root
 		end
@@ -628,14 +630,22 @@ return function(ctx)
 	end
 	local function hover(root, goal)
 		lockVelocity(root)
-		if anchorCFrame and (anchorCFrame.Position - goal.Position).Magnitude <= ARRIVE_DIST and (root.Position - goal.Position).Magnitude <= 40 then
-			cancelTween()
-			anchorCFrame = goal
-			return true
+		local goalPos = goal.Position
+		if anchorCFrame then
+			local drift = (anchorCFrame.Position - goalPos).Magnitude
+			if drift <= 18 and (root.Position - goalPos).Magnitude <= 48 then
+				cancelTween()
+				anchorCFrame = CFrame.lookAt(goalPos, goalPos + anchorCFrame.LookVector)
+				return true
+			end
+			if drift > 65 then
+				anchorCFrame = nil
+				clearForces(root)
+			end
 		end
-		if anchorCFrame then anchorCFrame = nil clearForces(root) end
-		if moveTo(root, goal) then
-			anchorCFrame = goal
+		local stableGoal = CFrame.lookAt(goalPos, goalPos + Vector3.new(0, -1, 0.01))
+		if moveTo(root, stableGoal) then
+			anchorCFrame = stableGoal
 			return true
 		end
 		return false
@@ -1429,10 +1439,12 @@ return function(ctx)
 				anchorPos = m.HumanoidRootPart.Position
 				pull(anchorMob, anchorPos)
 				mobMagnet(anchorPos, anchorMob, filter, MAGNET_MAX_MOBS)
-				if hover(root, CFrame.new(anchorPos + Vector3.new(0, HEIGHT, 0))) then
+				local aimPos = anchorPos + Vector3.new(0, HEIGHT, 0)
+				if hover(root, CFrame.lookAt(aimPos, anchorPos)) then
 					equipSpecificTool(tool)
 					V.click(tool)
 				end
+				setStatus("Mastery", cleanName(m.Name))
 			elseif tool then
 				hover(root, highWaitGoal(root, safeWaitPos))
 				setStatus("HighWait", activeMode)
@@ -1486,7 +1498,7 @@ return function(ctx)
 				task.wait(0.08)
 			end
 		end)
-		task.spawn(function() while token == modeToken and gui.Parent do pcall(fastAttack) task.wait() end end)
+		task.spawn(function() while token == modeToken and gui.Parent do pcall(fastAttack) task.wait(0.025) end end)
 	end
 
 	local function modeCallback(mode)
