@@ -16,8 +16,8 @@ return function(ctx)
 	local farmPage = ctx.pages["Farm"]
 	local VERIFY_MODE = ctx.VERIFY_MODE == true
 
-	local SPEED, HEIGHT = 300, 48
-	local WAIT_HEIGHT = 180
+	local SPEED, HEIGHT = 250, 30
+	local WAIT_HEIGHT = 60
 	local ARRIVE_DIST = 12
 	local ATTACK_DELAY = 0.045 -- nhịp tối ưu tránh server bỏ damage
 	local ATTACK_MAX_EXTRA = 6
@@ -347,78 +347,83 @@ return function(ctx)
 		table.clear(magnetList)
 		V.gom = "-"
 	end
-	local function pull(mob, pos)
+	local function pull(mob, pos, center)
 		if not alive(mob) or V.isBoss(mob.Name) then return nil end
+		V.banned = V.banned or setmetatable({}, { __mode = "k" })
+		if (V.banned[mob] or 0) > os.clock() then return nil end
 		local state
 		pcall(function()
 			local hrp, hum = mob.HumanoidRootPart, mob.Humanoid
-			if not mobState[mob] then mobState[mob] = { speed = hum.WalkSpeed, jump = hum.JumpPower, collide = hrp.CanCollide } end
-			if sethiddenproperty then pcall(sethiddenproperty, hrp, "NetworkOwnership", player) end
-			for _, c in ipairs(hrp:GetChildren()) do if c:IsA("BodyVelocity") or c:IsA("BodyGyro") then c:Destroy() end end
-			hrp.Anchored = false
-			hum.WalkSpeed, hum.JumpPower, hrp.CanCollide = 0, 0, false
-			local bp = hrp:FindFirstChild("OTF_Pull") or ui.make("BodyPosition", { Name = "OTF_Pull", MaxForce = Vector3.new(1e5, 1e5, 1e5), P = 3e4, D = 1.2e3 }, hrp)
-			bp.Position = pos
-			if (hrp.Position - pos).Magnitude > 22 then
-				hrp.CFrame = hrp.CFrame:Lerp(CFrame.new(pos), 0.5)
+			-- không giữ owner thì không đụng vào, tránh giật
+			if isnetworkowner and not isnetworkowner(hrp) then
+				releaseMob(mob)
+				state = "local-only"
+				return
 			end
+			local saved = mobState[mob]
+			if not saved then
+				saved = { speed = hum.WalkSpeed, jump = hum.JumpPower, collide = hrp.CanCollide, origin = hrp.Position, bad = 0 }
+				mobState[mob] = saved
+			end
+			-- anti-rubberband: xa spawn quá hoặc cứ bị kéo ngược thì thả 5 giây
+			if saved.last and (hrp.Position - saved.last).Magnitude > 40 then saved.bad += 1 end
+			if saved.bad >= 4 or (center and (saved.origin - center).Magnitude > BRING_RADIUS + 40) then
+				releaseMob(mob)
+				V.banned[mob] = os.clock() + 5
+				return
+			end
+			hum.WalkSpeed, hum.JumpPower, hrp.CanCollide = 0, 0, false
+			local bp = hrp:FindFirstChild("OTF_Pull") or ui.make("BodyPosition", { Name = "OTF_Pull", MaxForce = Vector3.new(1e5, 1e5, 1e5), P = 2e4, D = 1.5e3 }, hrp)
+			bp.Position = pos
+			if (hrp.Position - pos).Magnitude > 8 then hrp.CFrame = CFrame.new(pos) end
 			hrp.AssemblyLinearVelocity = Vector3.zero
-			state = (not isnetworkowner or isnetworkowner(hrp)) and "held" or "local-only"
+			saved.last = pos
+			state = "held"
 		end)
 		return state
 	end
 
 	local function mobMagnet(centerPos, anchor, filter, maxCount)
-		if not V.mobMagnetEnabled or V.dry() or not centerPos then
-			table.clear(magnetList)
-			V.gom = "-"
+		if not V.mobMagnetEnabled or V.dry() or not centerPos or not (anchor and alive(anchor)) then
+			releaseMobs()
 			return
 		end
-		local limit = maxCount or MAGNET_MAX_MOBS
+		if os.clock() - (V.magnetAt or 0) < 0.08 then return end
+		V.magnetAt = os.clock()
 		local folder = workspace:FindFirstChild("Enemies")
 		if not folder then return end
-
-		local baseName = (anchor and alive(anchor)) and cleanName(anchor.Name) or nil
-		local candidates = {}
+		local baseName = cleanName(anchor.Name)
+		local list = {}
 		for _, m in ipairs(folder:GetChildren()) do
-			if m ~= anchor and alive(m) and not V.isBoss(m.Name) then
-				local okFilter = true
-				if filter then
-					local pass, err = pcall(filter, m)
-					okFilter = pass and err == true
-				elseif baseName then
-					okFilter = cleanName(m.Name) == baseName
-				end
-				if okFilter then
-					local d = (m.HumanoidRootPart.Position - centerPos).Magnitude
-					if d <= BRING_RADIUS then
-						table.insert(candidates, { mob = m, dist = d })
-					end
-				end
+			if m ~= anchor and alive(m) and not V.isBoss(m.Name) and cleanName(m.Name) == baseName
+				and (not filter or select(2, pcall(filter, m)) == true) then
+				local d = (m.HumanoidRootPart.Position - centerPos).Magnitude
+				if d <= BRING_RADIUS then table.insert(list, { m, d }) end
 			end
 		end
-		table.sort(candidates, function(a, b) return a.dist < b.dist end)
+		table.sort(list, function(a, b) return a[2] < b[2] end)
 
 		table.clear(magnetList)
-		local heldCount, localCount = 0, 0
-		for i = 1, math.min(#candidates, limit) do
-			local m = candidates[i].mob
-			local angle = (i / math.max(1, math.min(#candidates, limit))) * math.pi * 2
-			local slotPos = centerPos + Vector3.new(math.cos(angle) * 4.5, 0, math.sin(angle) * 4.5)
-			local st = pull(m, slotPos)
+		local keep = { [anchor] = true }
+		local count = math.min(#list, maxCount or MAGNET_MAX_MOBS)
+		local style = V.magnetStyle or "SameMob"
+		local held = 0
+		for i = 1, count do
+			local m = list[i][1]
+			local radius = style == "Stack" and 0 or style == "Circle" and 6 or 4
+			local angle = i / count * math.pi * 2
+			local st = pull(m, centerPos + Vector3.new(math.cos(angle) * radius, 0, math.sin(angle) * radius), centerPos)
 			if st then
+				keep[m] = true
 				table.insert(magnetList, m)
-				if st == "held" then heldCount += 1 else localCount += 1 end
+				if st == "held" then held += 1 end
 			end
 		end
-		extraMob = magnetList[1]
-		if #magnetList == 0 then
-			V.gom = "-"
-		elseif heldCount > 0 then
-			V.gom = "held:" .. #magnetList
-		else
-			V.gom = "local:" .. localCount
+		for m in pairs(mobState) do
+			if not keep[m] or not alive(m) then releaseMob(m) end
 		end
+		extraMob = magnetList[1]
+		V.gom = #magnetList == 0 and "-" or ("held:" .. held .. " local:" .. (#magnetList - held))
 	end
 
 	local function clearForces(root)
@@ -434,23 +439,34 @@ return function(ctx)
 		V.auraHp, V.auraHpAt, V.auraSeenAt, V.raidAnchor, anchorCFrame = nil, nil, nil, nil, nil
 		if root then clearForces(root) end
 	end
-	local function onHeartbeat()
-		if not anchorCFrame then return end
+	-- NGUỒN DUY NHẤT ghi CFrame: hover() chỉ đặt đích (anchorCFrame), Heartbeat mới di chuyển
+	local function onHeartbeat(dt)
 		pcall(function()
 			local _, hum, root = getParts()
 			if not root then return end
-			if hum and hum.Sit then hum.Sit = false end
-			if (root.Position - anchorCFrame.Position).Magnitude > 500 then anchorCFrame = nil clearForces(root) return end
-			lockVelocity(root)
-			local posDiff = (root.Position - anchorCFrame.Position).Magnitude
-			if posDiff > math.max(LOCK_DRIFT, 9) and posDiff < 120 then
-				root.CFrame = root.CFrame:Lerp(anchorCFrame, 0.45)
-			end
-			if anchorPos and not V.dry() and (os.clock() - (V.lastMagnetBeat or 0)) >= 0.08 then
-				V.lastMagnetBeat = os.clock()
-				if alive(anchorMob) then
-					pull(anchorMob, anchorPos)
+			if hum.Sit then hum.Sit = false end
+			lockVelocity(root) -- không có đích thì đứng yên, không rơi xuyên sàn
+			if anchorCFrame then
+				local pos, goal = root.Position, anchorCFrame.Position
+				-- bị server kéo ngược thì chậm lại
+				if V.lastWritten and (pos - V.lastWritten).Magnitude > 25 then V.slowUntil = os.clock() + 3 end
+				local aim = goal
+				if ((goal - pos) * Vector3.new(1, 0, 1)).Magnitude > 60 then
+					-- đường xa: bay lên cao, đi ngang, rồi mới hạ xuống
+					local cruise = math.max(goal.Y, V.cruiseY or goal.Y)
+					aim = pos.Y < cruise - 8 and Vector3.new(pos.X, cruise, pos.Z) or Vector3.new(goal.X, cruise, goal.Z)
 				end
+				local delta = aim - pos
+				local speed = os.clock() < (V.slowUntil or 0) and SPEED * 0.6 or SPEED
+				local step = math.min(delta.Magnitude, speed * math.min(dt, 0.1))
+				local new = delta.Magnitude > 0.05 and pos + delta.Unit * step or aim
+				root.CFrame = CFrame.new(new) * anchorCFrame.Rotation
+				V.lastWritten = new
+			else
+				V.lastWritten = nil
+			end
+			if alive(anchorMob) and anchorPos and not V.dry() then
+				pull(anchorMob, anchorPos, anchorPos)
 				mobMagnet(anchorPos, anchorMob, V.magnetFilter, MAGNET_MAX_MOBS)
 			end
 		end)
@@ -545,10 +561,10 @@ return function(ctx)
 		if not root then return end
 
 		local kindOverride = activeMode:find("^Mastery") and activeMode:gsub("^Mastery", "") or nil
-		local target = alive(anchorMob) and anchorMob or findMob(function() return true end, root.Position, 160)
+		local target = alive(anchorMob) and anchorMob or nil
 		if not target then return end
 		local tRoot = target:FindFirstChild("HumanoidRootPart")
-		if not tRoot or (tRoot.Position - root.Position).Magnitude > 160 then return end
+		if not tRoot or (tRoot.Position - root.Position).Magnitude > 70 then return end
 
 		local tool, kind
 		if kindOverride then
@@ -586,69 +602,31 @@ return function(ctx)
 			end
 		end
 		V.sendHits(tRoot, others)
+		-- máu không giảm thì giãn nhịp, giảm được thì tăng lại
+		local hp = target.Humanoid.Health
+		if V.hpTarget ~= target or hp < V.hp then
+			V.hpTarget, V.hp, V.hpAt = target, hp, now
+			adaptiveDelay = math.max(ATTACK_DELAY, adaptiveDelay - 0.002)
+		elseif now - V.hpAt > 1.5 then
+			V.hpAt = now
+			adaptiveDelay = math.min(0.16, adaptiveDelay + 0.015)
+		end
 	end
 
-	local function cancelTween() if activeTween then activeTween:Cancel() end activeTween, tweenGoal = nil, nil end
-	local function resetMove() cancelTween() lastDist, progressGoal, fallbackUntil = nil, nil, 0 end
-	local function moveTo(root, goal)
-		local now = os.clock()
-		local dist = (root.Position - goal.Position).Magnitude
-		local dt = math.min(now - (lastStep > 0 and (now - lastStep) or 0.05), 0.1)
-		lastStep = now
-		lockVelocity(root)
-
-		if dist <= math.max(ARRIVE_DIST, 16) then
-			cancelTween()
-			lastDist, progressGoal, fallbackUntil = nil, nil, 0
-			return true
-		end
-
-		if not progressGoal or (progressGoal - goal.Position).Magnitude > 35 then
-			lastDist, lastCheck, fallbackUntil, progressGoal = dist, now, 0, goal.Position
-		elseif now - lastCheck > 2.2 then
-			if lastDist - dist < 14 then
-				fallbackUntil = now + 2.2
-			end
-			lastDist, lastCheck = dist, now
-		end
-
-		if now < fallbackUntil then
-			cancelTween()
-			local step = math.min(dist, SPEED * dt)
-			local dir = (goal.Position - root.Position).Unit
-			root.CFrame = CFrame.new(root.Position + dir * step)
-			return false
-		end
-
-		if not activeTween or V.tweenRoot ~= root or activeTween.PlaybackState ~= Enum.PlaybackState.Playing or (tweenGoal.Position - goal.Position).Magnitude > 18 then
-			cancelTween()
-			local dur = math.max(dist / SPEED, 0.1)
-			activeTween = ui.tween(root, dur, { CFrame = goal }, Enum.EasingStyle.Linear)
-			tweenGoal, V.tweenRoot = goal, root
-		end
-		return false
+	local function cancelTween()
+		anchorCFrame, V.cruiseY, V.lastWritten = nil, nil, nil
 	end
+	local function resetMove() cancelTween() end
 	local function hover(root, goal)
-		lockVelocity(root)
-		local goalPos = goal.Position
-		if anchorCFrame then
-			local drift = (anchorCFrame.Position - goalPos).Magnitude
-			if drift <= 18 and (root.Position - goalPos).Magnitude <= 48 then
-				cancelTween()
-				anchorCFrame = CFrame.lookAt(goalPos, goalPos + anchorCFrame.LookVector)
-				return true
-			end
-			if drift > 65 then
-				anchorCFrame = nil
-				clearForces(root)
-			end
+		local p = goal.Position
+		local pos = Vector3.new(p.X, math.max(p.Y, 20), p.Z)
+		local look = goal.LookVector * Vector3.new(1, 0, 1)
+		if look.Magnitude < 0.1 then look = Vector3.new(0, 0, -1) end
+		if not anchorCFrame or (anchorCFrame.Position - pos).Magnitude > 40 then
+			V.cruiseY = math.max(root.Position.Y, pos.Y) + 50
 		end
-		local stableGoal = CFrame.lookAt(goalPos, goalPos + Vector3.new(0, -1, 0.01))
-		if moveTo(root, stableGoal) then
-			anchorCFrame = stableGoal
-			return true
-		end
-		return false
+		anchorCFrame = CFrame.lookAt(pos, pos + look.Unit) -- đứng thẳng
+		return (root.Position - pos).Magnitude <= 10
 	end
 	local function resetCombat() anchorCFrame, spotPos, spotSince, anchorMob, anchorPos, extraMob, safeWaitPos = nil, nil, nil, nil, nil, nil, nil V.magnetFilter = nil releaseMobs() end
 	local function leaveCombat() if anchorMob or extraMob or #magnetList > 0 then resetCombat() end end
@@ -716,6 +694,18 @@ return function(ctx)
 		end
 		spotPos, spotSince, safeWaitPos = nil, nil, anchorMob.HumanoidRootPart.Position
 		local p = anchorMob.HumanoidRootPart.Position
+		-- quái chạy quá xa bãi thì bỏ, không đuổi ra biển
+		if dest and #spots > 0 and not V.isBoss(anchorMob.Name) then
+			local near = false
+			for _, s in ipairs(spots) do
+				if (p - s).Magnitude < 350 then near = true break end
+			end
+			if not near then
+				anchorMob, anchorPos = nil, nil
+				releaseMobs()
+				return
+			end
+		end
 		if V.isBoss(anchorMob.Name) or (p - anchorPos).Magnitude > 30 then anchorPos = p end
 		if anchorPos and not V.dry() then
 			pull(anchorMob, anchorPos)
@@ -1313,7 +1303,13 @@ return function(ctx)
 		end
 
 		local spots = findSpots(namesFor(q.MobName))
-		if #spots == 0 and q.CFrameMob then table.insert(spots, q.CFrameMob.Position) end
+		if q.CFrameMob then
+			local valid = {}
+			for _, s in ipairs(spots) do
+				if (s - q.CFrameMob.Position).Magnitude < 900 then table.insert(valid, s) end
+			end
+			spots = #valid > 0 and valid or { q.CFrameMob.Position }
+		end
 		engage(root, mobFilter, spots, q.MobName)
 	end
 	local function zoneSpots(zone)
@@ -1522,6 +1518,7 @@ return function(ctx)
 		if not on then releaseMobs() end
 	end)
 	ui.setToggleState("MobMagnet", true, true)
+	ui.createCycle(farmPage, "Kiểu gom", { "SameMob", "Stack", "Circle" }, 0, function(style) V.magnetStyle = style end, 1)
 	ui.createToggle(farmPage, "Level", MODE_LABEL.Level, 1, modeCallback("Level"))
 	ui.createSection(farmPage, "Bone", 2)
 	ui.createToggle(farmPage, "Bone", MODE_LABEL.Bone, 4, modeCallback("Bone"))
