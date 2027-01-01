@@ -374,7 +374,6 @@ return function(ctx)
 		V.gom = "-"
 	end
 
-	-- nới simulation radius để dễ nhận quyền sở hữu quái (executor không có thì bỏ qua)
 	function gatherModule.claim()
 		if os.clock() - (gatherModule.claimAt or 0) < 1 then return end
 		gatherModule.claimAt = os.clock()
@@ -400,7 +399,6 @@ return function(ctx)
 					if owned then gatherModule.ownerWorks = true end
 				end
 			end
-			-- isnetworkowner từng đúng thì tin nó; chưa bao giờ đúng thì kéo thử và theo dõi giật ngược
 			if not owned and gatherModule.ownerWorks then
 				gatherModule.releaseMob(mob)
 				return
@@ -451,7 +449,6 @@ return function(ctx)
 			gatherModule.cleanup()
 			return
 		end
-		-- Level: chỉ đúng quái nhiệm vụ. Mode khác: theo bộ lọc của mode
 		local match = accept
 		if activeMode == "Level" then
 			local questMob = questMobName or (lockedQuest and lockedQuest.MobName)
@@ -549,7 +546,6 @@ return function(ctx)
 		if root then clearForces(root) end
 	end
 
-	-- NGUỒN DUY NHẤT ghi CFrame: hover() chỉ đặt đích (anchorCFrame), Heartbeat mới di chuyển
 	local function onHeartbeat(dt)
 		if not activeMode then return end
 		pcall(function()
@@ -1289,7 +1285,10 @@ return function(ctx)
 					qMob = parseQuestMobName(obj.Text)
 				end
 				local low = string.lower(obj.Text)
-				if counterDone(obj.Text) or low:find("completed", 1, true) or low:find("hoàn thành", 1, true) then
+				if counterDone(obj.Text)
+					or low:find("completed", 1, true)
+					or low:find("hoàn thành", 1, true)
+				then
 					done = true
 				end
 			end
@@ -1408,7 +1407,7 @@ return function(ctx)
 		end
 
 		if levelState == LEVEL_STATES.ACCEPT_QUEST or levelState == LEVEL_STATES.RETURN_TO_QUEST_NPC or levelState == LEVEL_STATES.ACCEPT_NEXT_QUEST then
-			local targetQ = (levelState == LEVEL_STATES.ACCEPT_NEXT_QUEST and fetched) or lockedQuest or fetched or currentQuest
+			local targetQ = fetched or currentQuest or lockedQuest
 			if not targetQ then
 				leaveCombat()
 				setStatus("Idle", "chờ quest")
@@ -1467,7 +1466,6 @@ return function(ctx)
 			return
 		end
 
-		-- Bắt buộc phải có nhiệm vụ mới được farm
 		if not lockedQuest or not lockedQuest.MobName or lockedQuest.MobName == "" then
 			leaveCombat()
 			setLevelState(LEVEL_STATES.ACCEPT_QUEST)
@@ -1488,17 +1486,12 @@ return function(ctx)
 				lockedQuest.HasGuiCounter = true
 				lockedQuest.KillCount = guiCur
 			end
-			-- Chỉ coi là hoàn thành khi thật sự đủ số lượng hoặc GUI báo hoàn thành
-			if guiDone and ((lockedQuest.KillCount or 0) >= (lockedQuest.NeedCount or 1)) then
+			if guiDone or ((lockedQuest.KillCount or 0) >= (lockedQuest.NeedCount or 1) and lockedQuest.HasGuiCounter) then
 				lockedQuest.Completed = true
-				setLevelState(LEVEL_STATES.VERIFY_QUEST_COMPLETE)
-				return
 			end
 		else
 			hiddenSince = hiddenSince or now
-			-- Chỉ quay lại NPC nếu đã xác nhận hoàn thành, hoặc mất GUI quá lâu khi đã hết nhiệm vụ thật sự
-			if (lockedQuest.KillCount or 0) >= (lockedQuest.NeedCount or 5) and (now - hiddenSince) >= DONE_DEBOUNCE then
-				lockedQuest.Completed = true
+			if lockedQuest.Completed then
 				setLevelState(LEVEL_STATES.VERIFY_QUEST_COMPLETE)
 				return
 			end
@@ -1523,7 +1516,7 @@ return function(ctx)
 				setLevelState(LEVEL_STATES.ATTACK_MONSTERS)
 				return
 			end
-			if now - verifyStartedAt >= DONE_DEBOUNCE then
+			if not visible and (now - (hiddenSince or now)) >= DONE_DEBOUNCE then
 				questCompletedAt = now
 				questCompletedKey = questKey(lockedQuest)
 				questHoldUntil = now + DONE_DEBOUNCE
