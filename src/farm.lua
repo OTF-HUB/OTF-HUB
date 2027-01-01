@@ -291,7 +291,7 @@ return function(ctx)
 	end
 	local function parseQuestMobName(text)
 		local raw = text:match("Đánh%s+bại%s+%d+%s+([^\n%(]+)") or text:match("Defeat%s+%d+%s+([^\n%(]+)")
-		if raw then return cleanName(raw) end
+		if raw then return (cleanName(raw):gsub("%s+$", ""):gsub("s$", "")) end
 		return nil
 	end
 	local function alive(m)
@@ -352,20 +352,17 @@ return function(ctx)
 	function gatherModule.releaseMob(mob)
 		local rec = gatherModule.records[mob]
 		if not rec then return end
+		gatherModule.records[mob] = nil
 		pcall(function()
-			local hrp = mob and mob:FindFirstChild("HumanoidRootPart")
-			local hum = mob and mob:FindFirstChildOfClass("Humanoid")
-			local align = hrp and hrp:FindFirstChild("OTF_GatherAlign")
-			if align then align:Destroy() end
-			local att = hrp and hrp:FindFirstChild("OTF_GatherAtt")
-			if att then att:Destroy() end
-			if hum and hum.Health > 0 then
-				hum.WalkSpeed = rec.walkSpeed
-				hum.JumpPower = rec.jumpPower
+			local hrp = mob:FindFirstChild("HumanoidRootPart")
+			local hum = mob:FindFirstChildOfClass("Humanoid")
+			for _, name in ipairs({ "OTF_GatherAlign", "OTF_GatherAtt" }) do
+				local o = hrp and hrp:FindFirstChild(name)
+				if o then o:Destroy() end
 			end
+			if hum then hum.WalkSpeed, hum.JumpPower = rec.walkSpeed, rec.jumpPower end
 			if hrp then hrp.CanCollide = rec.canCollide end
 		end)
-		gatherModule.records[mob] = nil
 	end
 
 	function gatherModule.cleanup()
@@ -374,6 +371,15 @@ return function(ctx)
 		end
 		table.clear(gatherModule.records)
 		table.clear(gatherModule.activeList)
+		V.gom = "-"
+	end
+
+	-- nới simulation radius để dễ nhận quyền sở hữu quái (executor không có thì bỏ qua)
+	function gatherModule.claim()
+		if os.clock() - (gatherModule.claimAt or 0) < 1 then return end
+		gatherModule.claimAt = os.clock()
+		if type(sethiddenproperty) == "function" then pcall(sethiddenproperty, player, "SimulationRadius", math.huge) end
+		if type(setsimulationradius) == "function" then pcall(setsimulationradius, math.huge, math.huge) end
 	end
 
 	function gatherModule.pullMob(mob, slotPos)
@@ -381,93 +387,113 @@ return function(ctx)
 			gatherModule.releaseMob(mob)
 			return false
 		end
-		local ok = pcall(function()
-			local hrp = mob.HumanoidRootPart
-			local hum = mob.Humanoid
-			if isnetworkowner and not isnetworkowner(hrp) then
+		gatherModule.banned = gatherModule.banned or setmetatable({}, { __mode = "k" })
+		if (gatherModule.banned[mob] or 0) > os.clock() then return false end
+		local state = false
+		pcall(function()
+			local hrp, hum = mob.HumanoidRootPart, mob.Humanoid
+			local owned = true
+			if type(isnetworkowner) == "function" then
+				local ok, result = pcall(isnetworkowner, hrp)
+				if ok then
+					owned = result == true
+					if owned then gatherModule.ownerWorks = true end
+				end
+			end
+			-- isnetworkowner từng đúng thì tin nó; chưa bao giờ đúng thì kéo thử và theo dõi giật ngược
+			if not owned and gatherModule.ownerWorks then
 				gatherModule.releaseMob(mob)
 				return
 			end
 			local rec = gatherModule.records[mob]
 			if not rec then
-				rec = {
-					walkSpeed = hum.WalkSpeed,
-					jumpPower = hum.JumpPower,
-					canCollide = hrp.CanCollide,
-					origin = hrp.Position,
-				}
+				rec = { walkSpeed = hum.WalkSpeed, jumpPower = hum.JumpPower, canCollide = hrp.CanCollide,
+					origin = hrp.Position, bad = 0, since = os.clock() }
 				gatherModule.records[mob] = rec
 			end
-			if (rec.origin - slotPos).Magnitude > GATHER_RADIUS + 80 then
+			if rec.lastSlot and os.clock() - rec.since > 0.6 and (hrp.Position - rec.lastSlot).Magnitude > 25 then
+				rec.bad += 1
+			end
+			if rec.bad >= 5 or (rec.origin - slotPos).Magnitude > GATHER_RADIUS + 80 then
 				gatherModule.releaseMob(mob)
+				gatherModule.banned[mob] = os.clock() + 5
 				return
 			end
-			hum.WalkSpeed = 0
-			hum.JumpPower = 0
-			hrp.CanCollide = false
-			local att = hrp:FindFirstChild("OTF_GatherAtt") or Instance.new("Attachment")
-			att.Name = "OTF_GatherAtt"
-			att.Parent = hrp
+			hum.WalkSpeed, hum.JumpPower, hrp.CanCollide = 0, 0, false
 
-			local align = hrp:FindFirstChild("OTF_GatherAlign") or Instance.new("AlignPosition")
-			align.Name = "OTF_GatherAlign"
-			align.Mode = Enum.PositionAlignmentMode.OneAttachment
-			align.Attachment0 = att
-			align.RigidityEnabled = false
-			align.MaxForce = 5e4
-			align.Responsiveness = 45
+			local att = hrp:FindFirstChild("OTF_GatherAtt")
+			if not att then
+				att = Instance.new("Attachment")
+				att.Name = "OTF_GatherAtt"
+				att.Parent = hrp
+			end
+			local align = hrp:FindFirstChild("OTF_GatherAlign")
+			if not align then
+				align = Instance.new("AlignPosition")
+				align.Name = "OTF_GatherAlign"
+				align.Mode = Enum.PositionAlignmentMode.OneAttachment
+				align.Attachment0 = att
+				align.MaxForce = 1e5
+				align.Responsiveness = 60
+				align.Parent = hrp
+			end
 			align.Position = slotPos
-			align.Parent = hrp
+			if (hrp.Position - slotPos).Magnitude > 10 then hrp.CFrame = CFrame.new(slotPos) end
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			rec.lastSlot = slotPos
+			state = true
 		end)
-		return ok and gatherModule.records[mob] ~= nil
+		return state
 	end
 
 	function gatherModule.update(centerPos, anchor, accept, questMobName)
-		local questMob = questMobName or (lockedQuest and lockedQuest.MobName)
-		if not V.gatherEnabled or V.dry() or not centerPos or not alive(anchor) or not questMob or questMob == "" then
+		if not V.gatherEnabled or V.dry() or not centerPos or not alive(anchor) then
 			gatherModule.cleanup()
 			return
 		end
-		if not gatherModule.isQuestMob(anchor, questMob) then
+		-- Level: chỉ đúng quái nhiệm vụ. Mode khác: theo bộ lọc của mode
+		local match = accept
+		if activeMode == "Level" then
+			local questMob = questMobName or (lockedQuest and lockedQuest.MobName)
+			match = function(m) return gatherModule.isQuestMob(m, questMob) end
+		end
+		if not match or not match(anchor) then
 			gatherModule.cleanup()
 			return
 		end
 		local now = os.clock()
 		if now - gatherModule.lastTick < 0.12 then return end
 		gatherModule.lastTick = now
+		gatherModule.claim()
 
 		local folder = workspace:FindFirstChild("Enemies")
 		if not folder then return end
-
 		local candidates = {}
 		for _, m in ipairs(folder:GetChildren()) do
-			if m ~= anchor and alive(m) and gatherModule.isQuestMob(m, questMob) and (not accept or accept(m)) then
+			if m ~= anchor and alive(m) and not V.isBoss(m.Name) and match(m) then
 				local dist = (m.HumanoidRootPart.Position - centerPos).Magnitude
-				if dist <= GATHER_RADIUS then
-					table.insert(candidates, { mob = m, dist = dist })
-				end
+				if dist <= GATHER_RADIUS then table.insert(candidates, { mob = m, dist = dist }) end
 			end
 		end
 		table.sort(candidates, function(a, b) return a.dist < b.dist end)
 
-		local keep = { [anchor] = true }
+		gatherModule.releaseMob(anchor)
+		local keep = {}
 		table.clear(gatherModule.activeList)
 		local count = math.min(#candidates, GATHER_MAX)
 		for i = 1, count do
 			local m = candidates[i].mob
-			local angle = (i / math.max(1, count)) * math.pi * 2
+			local angle = (i / count) * math.pi * 2
 			local slot = centerPos + Vector3.new(math.cos(angle) * GATHER_SPACING, 0, math.sin(angle) * GATHER_SPACING)
 			if gatherModule.pullMob(m, slot) then
 				keep[m] = true
 				table.insert(gatherModule.activeList, m)
 			end
 		end
-
 		for mob in pairs(gatherModule.records) do
-			if not keep[mob] or not alive(mob) or not gatherModule.isQuestMob(mob, questMob) then
-				gatherModule.releaseMob(mob)
-			end
+			if not keep[mob] or not alive(mob) then gatherModule.releaseMob(mob) end
 		end
+		V.gom = #gatherModule.activeList .. "/" .. count
 	end
 
 	local function isKind(t, kind) return t:IsA("Tool") and table.find(WEAPON.Tips[kind], t.ToolTip) ~= nil end
@@ -1359,7 +1385,7 @@ return function(ctx)
 				lockedQuest = {
 					QuestName = currentQuest.QuestName,
 					LevelQuest = currentQuest.LevelQuest,
-					MobName = guiMob or currentQuest.MobName,
+					MobName = guiMob and #namesFor(guiMob) > 1 and guiMob or currentQuest.MobName,
 					CFrameQuest = currentQuest.CFrameQuest,
 					CFrameMob = currentQuest.CFrameMob,
 					NeedCount = guiNeed or currentQuest.NeedCount or 5,
@@ -1449,7 +1475,9 @@ return function(ctx)
 			questEverSeen = true
 			questConfirmedAt = now
 			if guiMob and guiMob ~= "" then
-				lockedQuest.MobName = guiMob
+				if #namesFor(guiMob) > 1 or findMob(function(m) return isTarget(m.Name, namesFor(guiMob)) end, root.Position, math.huge) then
+					lockedQuest.MobName = guiMob
+				end
 			end
 			if guiNeed then lockedQuest.NeedCount = guiNeed end
 			if guiCur ~= nil then
@@ -1517,7 +1545,7 @@ return function(ctx)
 			local mob = engage(root, mobFilter, spots, lockedQuest.MobName, true, lockedQuest.MobName)
 			if mob and anchorPos then
 				gatherModule.update(anchorPos, mob, mobFilter, lockedQuest.MobName)
-				if #gatherModule.activeList > 0 or not V.gatherEnabled then
+				if true then -- không có quái phụ vẫn đánh
 					setLevelState(LEVEL_STATES.ATTACK_MONSTERS)
 				end
 			end
@@ -1635,6 +1663,7 @@ return function(ctx)
 			if m then
 				anchorMob = m
 				anchorPos = m.HumanoidRootPart.Position
+				gatherModule.update(anchorPos, m, filter)
 				hover(root, CFrame.new(anchorPos + Vector3.new(0, HEIGHT + 8, 0)))
 				setStatus("ObsFarm", cleanName(m.Name))
 			else
@@ -1649,6 +1678,7 @@ return function(ctx)
 			if tool and m then
 				anchorMob = m
 				anchorPos = m.HumanoidRootPart.Position
+				gatherModule.update(anchorPos, m, filter)
 				local aimPos = anchorPos + Vector3.new(0, HEIGHT, 0)
 				if hover(root, CFrame.lookAt(aimPos, anchorPos)) then
 					equipSpecificTool(tool)
