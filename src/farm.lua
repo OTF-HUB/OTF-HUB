@@ -22,8 +22,8 @@ return function(ctx)
 	local ATTACK_DELAY = 0.035 -- nhịp sàn; tự giãn khi máu quái không tụt
 	local ATTACK_MAX_EXTRA = 6
 	local MAX_HIT_DIST = 70 -- giới hạn phía client, giới hạn thật của server chưa đo
-	local GATHER_RADIUS = 160
-	local GATHER_MAX = 8
+	local GATHER_RADIUS = 300
+	local GATHER_MAX = 12
 	local GATHER_SPACING = 4.5
 	local FALLBACK_DRIFT = 12
 	local LOCK_TOLERANCE = 2
@@ -120,7 +120,7 @@ return function(ctx)
 		[4442272183] = 2, [79091703265657] = 2,
 		[7449423635] = 3, [100117331123089] = 3,
 	}
-	local MobAlias = { ["Water Fighter"] = { "Võ Sĩ Thủy Quyền", "Võ Sĩ Thuỷ Quyền", "Thủy Quyền", "Thuỷ Quyền" } }
+	local MobAlias = { ["Water Fighter"] = { "Võ Sĩ Thủy Quyền", "Võ Sĩ Thuỷ Quyền", "Thủy Quyền", "Thuỷ Quyền" }, ["Skull Slayer"] = { "Kẻ Giết Sọ", "Đầu Lâu Kẻ Tiêu Diệt" } }
 	local function entry(level, questName, index, mob, npcPos, mobPos, needCount)
 		return {
 			Level = level, QuestName = questName, LevelQuest = index,
@@ -253,6 +253,7 @@ return function(ctx)
 			for _, alias in ipairs(aliases) do
 				if string.lower(alias) == string.lower(mob) then
 					table.insert(names, canonical)
+					for _, other in ipairs(aliases) do table.insert(names, other) end
 					break
 				end
 			end
@@ -372,7 +373,10 @@ return function(ctx)
 	-- ================== MODULE GOM QUÁI (TÁCH BIỆT, CHỈ DÒ ĐÚNG TÊN QUÁI NHIỆM VỤ) ==================
 	function gatherModule.isQuestMob(mob, questMobName)
 		if not mob or type(questMobName) ~= "string" or questMobName == "" then return false end
-		return isTarget(mob.Name, namesFor(questMobName))
+		local names = namesFor(questMobName)
+		if isTarget(mob.Name, names) then return true end
+		local hum = mob:FindFirstChildOfClass("Humanoid")
+		return not isBossName(mob.Name) and hum ~= nil and isTarget(hum.DisplayName, names)
 	end
 
 	function gatherModule.releaseMob(mob)
@@ -735,6 +739,7 @@ return function(ctx)
 
 			local hitRemote = net:FindFirstChild("RE/RegisterHit")
 			local send = V.hitSender
+			V.report("HitPath", true, send and "SendHitsToServer" or (hitRemote and "RegisterHit" or "không có remote"))
 			if not send then
 				if hitRemote then hitRemote:FireServer(mainPart, batch) end
 				return
@@ -795,7 +800,7 @@ return function(ctx)
 		for _, m in ipairs(gatherModule.activeList) do add(m) end
 		local folder = workspace:FindFirstChild("Enemies")
 		for _, m in ipairs(folder and folder:GetChildren() or {}) do add(m) end
-		V.sendHits(tRoot, others)
+		V.sendHits(target:FindFirstChild("Head") or tRoot, others)
 
 		-- backoff: máu không tụt 1 giây thì giãn nhịp, tụt lại thì tăng nhịp dần
 		local hum = target:FindFirstChildOfClass("Humanoid")
@@ -841,7 +846,7 @@ return function(ctx)
 	function V.inSafeZone()
 		local now = os.clock()
 		if now < V.safeIgnoreUntil then return false end
-		if now - V.safeAt < 0.5 then return V.safe end
+		if now - V.safeAt < 2 then return V.safe end
 		V.safeAt, V.safe = now, false
 		local pg = player:FindFirstChild("PlayerGui")
 		for _, o in ipairs(pg and pg:GetDescendants() or {}) do
@@ -876,6 +881,12 @@ return function(ctx)
 			anchorMob, anchorPos = nil, nil
 		end
 		local seen = anchorMob or findMob(accept, root.Position, math.huge)
+		V.mobMemory = V.mobMemory or {}
+		if seen and seen:FindFirstChild("HumanoidRootPart") then
+			V.mobMemory[label] = seen.HumanoidRootPart.Position
+		elseif #spots == 0 and V.mobMemory[label] then
+			spots = { V.mobMemory[label] }
+		end
 		local dest = seen and seen.HumanoidRootPart.Position or (#spots > 0 and spots[(spotIndex - 1) % #spots + 1]) or nil
 		if V.escapeSafe(root, dest) then return end
 		if not anchorMob then
@@ -893,7 +904,7 @@ return function(ctx)
 		if not anchorMob then
 			gatherModule.cleanup()
 			if #spots == 0 then
-				if not safeWaitPos then setStatus("NoSpot", label) return end
+				if not safeWaitPos then V.report("NoSpot", false, label) setStatus("NoSpot", label) return end
 				hover(root, highWaitGoal(root, safeWaitPos))
 				setStatus("HighWait", label)
 				return
