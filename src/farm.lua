@@ -27,7 +27,7 @@ return function(ctx)
 	local DONE_DEBOUNCE = 0.6
 	local START_COOLDOWN = 1.6
 	local START_TIMEOUT = 8
-	local QUEST_CONFIRM_TIMEOUT = 4.0
+	local QUEST_CONFIRM_TIMEOUT = 10.0
 	local BLIND_TIMEOUT = 150
 	local SPOT_DWELL = 4
 	local BV_NAME = "OTF_LockBV"
@@ -1396,10 +1396,12 @@ return function(ctx)
 				questLockedKey = questKey(lockedQuest)
 				questEverSeen = true
 				questConfirmedAt = now
+				hiddenSince = nil
 				setLevelState(LEVEL_STATES.FIND_MONSTERS)
 			else
 				lockedQuest = nil
 				questLockedKey = nil
+				hiddenSince = nil
 				setLevelState(LEVEL_STATES.ACCEPT_QUEST)
 			end
 			return
@@ -1448,6 +1450,7 @@ return function(ctx)
 						table.clear(trackedAliveSet)
 						questEverSeen = false
 						questConfirmedAt = 0
+						hiddenSince = nil
 						acceptedAt = os.clock()
 						anchorCFrame = nil
 						clearForces(root)
@@ -1474,6 +1477,7 @@ return function(ctx)
 		if visible then
 			questEverSeen = true
 			questConfirmedAt = now
+			hiddenSince = nil
 			if guiMob and guiMob ~= "" then
 				if #namesFor(guiMob) > 1 or findMob(function(m) return isTarget(m.Name, namesFor(guiMob)) end, root.Position, math.huge) then
 					lockedQuest.MobName = guiMob
@@ -1484,23 +1488,26 @@ return function(ctx)
 				lockedQuest.HasGuiCounter = true
 				lockedQuest.KillCount = guiCur
 			end
-			if guiDone then
+			-- Chỉ coi là hoàn thành khi thật sự đủ số lượng hoặc GUI báo hoàn thành
+			if guiDone and ((lockedQuest.KillCount or 0) >= (lockedQuest.NeedCount or 1)) then
 				lockedQuest.Completed = true
 				setLevelState(LEVEL_STATES.VERIFY_QUEST_COMPLETE)
 				return
 			end
 		else
-			if not questEverSeen and acceptedAt > 0 and (now - acceptedAt) > QUEST_CONFIRM_TIMEOUT then
-				-- Chưa xác nhận được quest trên GUI -> không farm, quay lại nhận quest
+			hiddenSince = hiddenSince or now
+			-- Chỉ quay lại NPC nếu đã xác nhận hoàn thành, hoặc mất GUI quá lâu khi đã hết nhiệm vụ thật sự
+			if (lockedQuest.KillCount or 0) >= (lockedQuest.NeedCount or 5) and (now - hiddenSince) >= DONE_DEBOUNCE then
+				lockedQuest.Completed = true
+				setLevelState(LEVEL_STATES.VERIFY_QUEST_COMPLETE)
+				return
+			end
+			if not questEverSeen and acceptedAt > 0 and (now - acceptedAt) > QUEST_CONFIRM_TIMEOUT and (now - hiddenSince) > QUEST_CONFIRM_TIMEOUT then
 				leaveCombat()
 				lockedQuest = nil
 				questLockedKey = nil
+				hiddenSince = nil
 				setLevelState(LEVEL_STATES.ACCEPT_QUEST)
-				return
-			end
-			if questEverSeen and not lockedQuest.HasGuiCounter and (lockedQuest.KillCount or 0) >= (lockedQuest.NeedCount or 5) then
-				lockedQuest.Completed = true
-				setLevelState(LEVEL_STATES.VERIFY_QUEST_COMPLETE)
 				return
 			end
 		end
@@ -1512,6 +1519,7 @@ return function(ctx)
 			leaveCombat()
 			if visible and not guiDone then
 				lockedQuest.Completed = false
+				hiddenSince = nil
 				setLevelState(LEVEL_STATES.ATTACK_MONSTERS)
 				return
 			end
@@ -1522,6 +1530,7 @@ return function(ctx)
 				lockedQuest = nil
 				questLockedKey = nil
 				questEverSeen = false
+				hiddenSince = nil
 				setLevelState(LEVEL_STATES.RETURN_TO_QUEST_NPC)
 			end
 			setStatus(LEVEL_STATES.VERIFY_QUEST_COMPLETE, currentQuest and currentQuest.QuestName or "Quest")
@@ -1545,9 +1554,7 @@ return function(ctx)
 			local mob = engage(root, mobFilter, spots, lockedQuest.MobName, true, lockedQuest.MobName)
 			if mob and anchorPos then
 				gatherModule.update(anchorPos, mob, mobFilter, lockedQuest.MobName)
-				if true then -- không có quái phụ vẫn đánh
-					setLevelState(LEVEL_STATES.ATTACK_MONSTERS)
-				end
+				setLevelState(LEVEL_STATES.ATTACK_MONSTERS)
 			end
 		elseif levelState == LEVEL_STATES.ATTACK_MONSTERS then
 			engage(root, mobFilter, spots, lockedQuest.MobName, true, lockedQuest.MobName)
