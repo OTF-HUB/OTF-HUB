@@ -26,6 +26,8 @@ return function(ctx)
 	local GATHER_MAX = 8
 	local GATHER_SPACING = 4.5
 	local FALLBACK_DRIFT = 12
+	local LOCK_TOLERANCE = 2
+	local CLAIM_TIMEOUT = 1.5
 	local DONE_DEBOUNCE = 1.2
 	local START_COOLDOWN = 3
 	local START_TIMEOUT = 8
@@ -392,6 +394,7 @@ return function(ctx)
 		end
 		table.clear(gatherModule.records)
 		table.clear(gatherModule.activeList)
+		gatherModule.claimTarget = nil
 		V.gom = "-"
 	end
 
@@ -407,15 +410,25 @@ return function(ctx)
 		return rec ~= nil and rec.owned == true
 	end
 
-	-- chạy mỗi Heartbeat: giữ quái đã gom đứng yên giữa hai lần update
+	-- chạy mỗi Heartbeat: gỡ lực đánh bay và ghim quái về đúng slot
 	function gatherModule.hold()
 		for mob, rec in pairs(gatherModule.records) do
 			if not alive(mob) then
 				gatherModule.releaseMob(mob)
 			elseif rec.owned then
-				local hrp, hum = mob.HumanoidRootPart, mob:FindFirstChildOfClass("Humanoid")
-				hum.WalkSpeed, hum.JumpPower, hrp.CanCollide = 0, 0, false
-				hrp.AssemblyLinearVelocity = Vector3.zero
+				pcall(function()
+					local hrp, hum = mob.HumanoidRootPart, mob:FindFirstChildOfClass("Humanoid")
+					for _, c in ipairs(hrp:GetChildren()) do
+						if c.Name:sub(1, 4) ~= "OTF_" and (c:IsA("BodyMover") or c:IsA("LinearVelocity") or c:IsA("VectorForce") or c:IsA("AngularVelocity")) then
+							c:Destroy()
+						end
+					end
+					hum.WalkSpeed, hum.JumpPower, hrp.CanCollide = 0, 0, false
+					hrp.AssemblyLinearVelocity, hrp.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+					if rec.lastSlot and (hrp.Position - rec.lastSlot).Magnitude > LOCK_TOLERANCE then
+						hrp.CFrame = CFrame.new(rec.lastSlot) * hrp.CFrame.Rotation
+					end
+				end)
 			end
 		end
 	end
@@ -443,7 +456,7 @@ return function(ctx)
 			local rec = gatherModule.records[mob]
 			if not owned and (hrp.Position - slotPos).Magnitude > FALLBACK_DRIFT then
 				gatherModule.releaseMob(mob)
-				gatherModule.banned[mob] = os.clock() + 3
+				if mob == anchorMob then gatherModule.banned[mob] = os.clock() + 3 end
 				return
 			end
 			if not rec then
@@ -452,10 +465,7 @@ return function(ctx)
 				gatherModule.records[mob] = rec
 			end
 			rec.owned = owned
-			if rec.lastSlot == slotPos and os.clock() - rec.since > 0.6 and (hrp.Position - slotPos).Magnitude > 25 then
-				rec.bad += 1
-			end
-			if rec.bad >= 5 or (rec.origin - slotPos).Magnitude > GATHER_RADIUS + 80 then
+			if (rec.origin - slotPos).Magnitude > GATHER_RADIUS + 80 then
 				gatherModule.releaseMob(mob)
 				gatherModule.banned[mob] = os.clock() + 5
 				return
@@ -489,7 +499,8 @@ return function(ctx)
 				align.Mode = Enum.PositionAlignmentMode.OneAttachment
 				align.Attachment0 = att
 				align.MaxForce = 1e5
-				align.Responsiveness = 60
+				align.Responsiveness = 200
+				align.RigidityEnabled = true
 				align.Parent = hrp
 			end
 			align.Position = slotPos
@@ -499,8 +510,31 @@ return function(ctx)
 		return state
 	end
 
+	-- quái chưa thuộc quyền mô phỏng của mình thì phải bay lại gần nó trước mới kéo được
+	function gatherModule.pickClaim(candidates, count)
+		gatherModule.skip = gatherModule.skip or setmetatable({}, { __mode = "k" })
+		local function unowned(m)
+			if not (alive(m) and gatherModule.ownerWorks and type(isnetworkowner) == "function") then return false end
+			local ok, owned = pcall(isnetworkowner, m.HumanoidRootPart)
+			return ok and owned ~= true and not gatherModule.records[m]
+		end
+		local current, now = gatherModule.claimTarget, os.clock()
+		if current and unowned(current) then
+			if now - gatherModule.claimSince < CLAIM_TIMEOUT then return end
+			gatherModule.skip[current] = now + 6
+		end
+		gatherModule.claimTarget = nil
+		for i = 1, count do
+			local m = candidates[i].mob
+			if unowned(m) and (gatherModule.skip[m] or 0) <= now then
+				gatherModule.claimTarget, gatherModule.claimSince = m, now
+				return
+			end
+		end
+	end
+
 	function gatherModule.update(centerPos, anchor, accept, questMobName)
-		if not V.gatherEnabled or V.dry() or not centerPos or not alive(anchor) then
+		if V.dry() or not centerPos or not alive(anchor) then
 			gatherModule.cleanup()
 			return
 		end
@@ -536,7 +570,7 @@ return function(ctx)
 			keep[anchor] = true
 			table.insert(gatherModule.activeList, anchor)
 		end
-		local count = math.min(#candidates, GATHER_MAX - 1)
+		local count = V.gatherEnabled and math.min(#candidates, GATHER_MAX - 1) or 0
 		local radius = math.max(GATHER_SPACING, count * GATHER_SPACING / (2 * math.pi))
 		for i = 1, count do
 			local m = candidates[i].mob
@@ -551,6 +585,7 @@ return function(ctx)
 			if not keep[mob] or not alive(mob) then gatherModule.releaseMob(mob) end
 		end
 		V.gom = #gatherModule.activeList .. "/" .. (count + 1)
+		gatherModule.pickClaim(candidates, count)
 	end
 
 	local function isKind(t, kind) return t:IsA("Tool") and table.find(WEAPON.Tips[kind], t.ToolTip) ~= nil end
@@ -723,7 +758,7 @@ return function(ctx)
 		if not root then return end
 
 		local kindOverride = activeMode:find("^Mastery") and activeMode:gsub("^Mastery", "") or nil
-		local target = alive(anchorMob) and anchorMob or findMob(function() return true end, root.Position, MAX_HIT_DIST)
+		local target = alive(anchorMob) and inHitRange(anchorMob.HumanoidRootPart) and anchorMob or findMob(function() return true end, root.Position, MAX_HIT_DIST)
 		if not target then return end
 		local tRoot = target:FindFirstChild("HumanoidRootPart")
 		if not tRoot or not inHitRange(tRoot) then return end
@@ -884,7 +919,9 @@ return function(ctx)
 			V.lockCenter = V.gatherEnabled and p or nil
 		end
 		gatherModule.update(anchorPos, anchorMob, accept, questMobName)
-		local there = hover(root, CFrame.new(anchorPos + Vector3.new(0, HEIGHT, 0)))
+		local aim, claim = anchorPos, gatherModule.claimTarget
+		if V.gatherEnabled and claim and alive(claim) then aim = claim.HumanoidRootPart.Position end
+		local there = hover(root, CFrame.new(aim + Vector3.new(0, HEIGHT, 0)))
 		setStatus(there and "HoverFarm" or "MoveMob", cleanName(anchorMob.Name))
 		return anchorMob
 	end
@@ -1457,7 +1494,8 @@ return function(ctx)
 			-- chỉ tính chết thật, không tính quái bị lọc tên khác đi
 			if not alive(m) then
 				trackedAliveSet[m] = nil
-				if lockedQuest then
+				local hum = m:FindFirstChildOfClass("Humanoid")
+				if lockedQuest and hum and hum.Health <= 0 then
 					lockedQuest.Deaths = (lockedQuest.Deaths or 0) + 1
 					if not lockedQuest.HasGuiCounter then
 						lockedQuest.KillCount = math.min(lockedQuest.NeedCount or 5, (lockedQuest.KillCount or 0) + 1)
@@ -1480,6 +1518,8 @@ return function(ctx)
 		local now = os.clock()
 		local visible, guiDone, guiCur, guiNeed, guiMob = readQuestGui()
 		local fetched = getQuest()
+		if visible then V.questGuiSeen = true end
+		if player.Character ~= V.questChar then V.questChar, V.respawnAt = player.Character, now end
 
 		if levelState == LEVEL_STATES.CHECK_QUEST then
 			leaveCombat()
@@ -1609,6 +1649,8 @@ return function(ctx)
 			end
 		else
 			hiddenSince = hiddenSince or now
+			-- GUI chưa nạp lại sau khi hồi sinh thì chưa tính là mất
+			if now - (V.respawnAt or 0) < 5 then hiddenSince = now end
 			local hidden = now - hiddenSince
 			-- GUI tắt ngay ở lượt giết cuối: số đọc cuối + số quái chết sau đó đã đủ
 			if not lockedQuest.Completed and questEverSeen and hidden >= DONE_DEBOUNCE then
@@ -1620,9 +1662,10 @@ return function(ctx)
 					setLevelState(LEVEL_STATES.VERIFY_QUEST_COMPLETE)
 					return
 				end
-			elseif (not questEverSeen and now - acceptedAt > QUEST_CONFIRM_TIMEOUT and hidden > QUEST_CONFIRM_TIMEOUT)
+			elseif (not questEverSeen and (V.questGuiSeen or (V.acceptRetries or 0) < 1) and now - acceptedAt > QUEST_CONFIRM_TIMEOUT and hidden > QUEST_CONFIRM_TIMEOUT)
 				or (questEverSeen and hidden > QUEST_LOST_TIMEOUT) then
-				V.report("Quest", false, "không xác nhận được quest, nhận lại")
+				V.acceptRetries = (V.acceptRetries or 0) + 1
+				V.report("Return", false, string.format("%.0f: GUI không hiện/mất, nhận lại quest", now))
 				lockedQuest = nil
 				questLockedKey = nil
 				hiddenSince = nil
@@ -1647,6 +1690,7 @@ return function(ctx)
 				questLockedKey = nil
 				questEverSeen = false
 				hiddenSince = nil
+				V.report("Return", true, string.format("%.0f: quest xong, về NPC", now))
 				setLevelState(LEVEL_STATES.RETURN_TO_QUEST_NPC)
 			end
 			setStatus(LEVEL_STATES.VERIFY_QUEST_COMPLETE, currentQuest and currentQuest.QuestName or "Quest")
@@ -1713,7 +1757,7 @@ return function(ctx)
 		if not island then leaveCombat() setStatus("Raid", "chờ vào raid") return end
 		local near = function(m) return (m.HumanoidRootPart.Position - root.Position).Magnitude < 1000 end
 		if (anchorMob and alive(anchorMob)) or findMob(near, root.Position, math.huge) then
-			if anchorMob and alive(anchorMob) then
+			if anchorMob and alive(anchorMob) and not gatherModule.isLocked(anchorMob) then
 				anchorPos = anchorMob.HumanoidRootPart.Position
 			end
 			engage(root, near, {}, "Raid")
@@ -1783,8 +1827,8 @@ return function(ctx)
 			local filter = function(x) return not isBossName(x.Name) end
 			local m = findMob(filter, root.Position, math.huge)
 			if m then
+				anchorPos = (anchorMob == m and gatherModule.isLocked(m) and anchorPos) or m.HumanoidRootPart.Position
 				anchorMob = m
-				anchorPos = m.HumanoidRootPart.Position
 				gatherModule.update(anchorPos, m, filter)
 				hover(root, CFrame.new(anchorPos + Vector3.new(0, HEIGHT + 8, 0)))
 				setStatus("ObsFarm", cleanName(m.Name))
@@ -1798,8 +1842,8 @@ return function(ctx)
 			local tool = findToolByKind(kind)
 			local m = findMob(filter, root.Position, math.huge)
 			if tool and m then
+				anchorPos = (anchorMob == m and gatherModule.isLocked(m) and anchorPos) or m.HumanoidRootPart.Position
 				anchorMob = m
-				anchorPos = m.HumanoidRootPart.Position
 				gatherModule.update(anchorPos, m, filter)
 				local aimPos = anchorPos + Vector3.new(0, HEIGHT, 0)
 				if hover(root, CFrame.lookAt(aimPos, anchorPos)) then
@@ -1825,6 +1869,7 @@ return function(ctx)
 		currentQuest, lockedQuest = nil, nil
 		questAcceptPending, questAcceptSentAt, questConfirmedAt = false, 0, 0
 		V.oldNotices, V.nextAttackAt, V.hitBusyAt = nil, nil, nil
+		V.acceptRetries, V.questChar, V.respawnAt = 0, nil, nil
 		table.clear(trackedAliveSet)
 		levelState = LEVEL_STATES.CHECK_QUEST
 		if mode and V.stopTele then V.stopTele() end
