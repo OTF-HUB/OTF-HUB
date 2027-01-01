@@ -19,15 +19,19 @@ return function(ctx)
 	local SPEED, HEIGHT = 250, 30
 	local WAIT_HEIGHT = 60
 	local ARRIVE_DIST = 12
-	local ATTACK_DELAY = 0.045 -- nhịp tối ưu tránh server bỏ damage
+	local ATTACK_DELAY = 0.035 -- nhịp sàn; tự giãn khi máu quái không tụt
 	local ATTACK_MAX_EXTRA = 6
+	local MAX_HIT_DIST = 70 -- giới hạn phía client, giới hạn thật của server chưa đo
 	local GATHER_RADIUS = 160
 	local GATHER_MAX = 8
 	local GATHER_SPACING = 4.5
-	local DONE_DEBOUNCE = 0.6
-	local START_COOLDOWN = 1.6
+	local FALLBACK_DRIFT = 12
+	local DONE_DEBOUNCE = 1.2
+	local START_COOLDOWN = 3
 	local START_TIMEOUT = 8
-	local QUEST_CONFIRM_TIMEOUT = 10.0
+	local QUEST_CONFIRM_TIMEOUT = 20.0
+	local QUEST_LOST_TIMEOUT = math.huge -- GUI mất mà không xác nhận xong: mặc định không quay về NPC
+	local DONE_PHRASES = { "hoàn thành nhiệm vụ", "nhiệm vụ hoàn thành", "quest completed", "quest complete" }
 	local BLIND_TIMEOUT = 150
 	local SPOT_DWELL = 4
 	local BV_NAME = "OTF_LockBV"
@@ -49,7 +53,10 @@ return function(ctx)
 		Poll = 4, V2 = "Alchemist", V3 = "Wenlocktoad",
 		V2Npc = { "Alchemist", "Nhà Giả Kim", "Alchemist NPC" },
 		V3Npc = { "arowe", "Arowe", "Wenlocktoad" },
+		-- CHƯA XÁC MINH trên build hiện tại: tham số và mã trả về của CommF_ cho quest tộc.
+		-- Đối chiếu với log [OTF][RaceQuestV2/V3] trong console.
 		Quest = { Query = "1", Accept = "2", Submit = "3", CanAccept = 0, Active = 1, Ready = 2, Done = -2 },
+		-- CHƯA XÁC MINH: tên object hoa trong workspace
 		FlowerAlias = { ["Blue Flower"] = "Flower1", ["Red Flower"] = "Flower2", ["Yellow Flower"] = "Flower3" },
 		Get = {
 			Ghoul = { { "Ectoplasm", "BuyCheck", 4 }, { "Ectoplasm", "Change", 4 } },
@@ -84,8 +91,7 @@ return function(ctx)
 	ctx.getModeToken = function() return modeToken end
 
 	local V = {
-		weapon = "Melee", gatherEnabled = false,
-		raceCache = {}, raceAt = {}, summonAt = -math.huge, busy = nil, spotSource = "-",
+		weapon = "Melee", gatherEnabled = false, raceCache = {}, raceAt = {}, summonAt = -math.huge, busy = nil, spotSource = "-",
 		healthPercent = 30, swordMasteryTarget = 600, selectedMaterial = "none", obsHop = false,
 		SHIP_DOOR = Vector3.new(923.21, 126.98, 32852.83),
 		SHIP_ENTER_CF = CFrame.new(-6500.5, 87.2, -125.1),
@@ -294,6 +300,21 @@ return function(ctx)
 		if raw then return (cleanName(raw):gsub("%s+$", ""):gsub("s$", "")) end
 		return nil
 	end
+	-- string.lower chỉ hạ chữ ASCII, nên "HOÀN THÀNH" phải hạ thêm các chữ tiếng Việt
+	local VI_UPPER = { "À", "Á", "Ã", "Â", "Ầ", "Đ", "Ệ", "Ị", "Ụ", "Ủ" }
+	local VI_LOWER = { "à", "á", "ã", "â", "ầ", "đ", "ệ", "ị", "ụ", "ủ" }
+	local function viLower(text)
+		local low = string.lower(text)
+		for i, upper in ipairs(VI_UPPER) do low = low:gsub(upper, VI_LOWER[i]) end
+		return low
+	end
+	local function hasDonePhrase(text)
+		local low = viLower(text)
+		for _, phrase in ipairs(DONE_PHRASES) do
+			if low:find(phrase, 1, true) then return true end
+		end
+		return false
+	end
 	local function alive(m)
 		if not (m and m.Parent) then return false end
 		local hum = m:FindFirstChildOfClass("Humanoid")
@@ -381,6 +402,24 @@ return function(ctx)
 		if type(setsimulationradius) == "function" then pcall(setsimulationradius, math.huge, math.huge) end
 	end
 
+	function gatherModule.isLocked(mob)
+		local rec = gatherModule.records[mob]
+		return rec ~= nil and rec.owned == true
+	end
+
+	-- chạy mỗi Heartbeat: giữ quái đã gom đứng yên giữa hai lần update
+	function gatherModule.hold()
+		for mob, rec in pairs(gatherModule.records) do
+			if not alive(mob) then
+				gatherModule.releaseMob(mob)
+			elseif rec.owned then
+				local hrp, hum = mob.HumanoidRootPart, mob:FindFirstChildOfClass("Humanoid")
+				hum.WalkSpeed, hum.JumpPower, hrp.CanCollide = 0, 0, false
+				hrp.AssemblyLinearVelocity = Vector3.zero
+			end
+		end
+	end
+
 	function gatherModule.pullMob(mob, slotPos)
 		if not alive(mob) or V.isBoss(mob.Name) then
 			gatherModule.releaseMob(mob)
@@ -390,7 +429,7 @@ return function(ctx)
 		if (gatherModule.banned[mob] or 0) > os.clock() then return false end
 		local state = false
 		pcall(function()
-			local hrp, hum = mob.HumanoidRootPart, mob.Humanoid
+			local hrp, hum = mob.HumanoidRootPart, mob:FindFirstChildOfClass("Humanoid")
 			local owned = true
 			if type(isnetworkowner) == "function" then
 				local ok, result = pcall(isnetworkowner, hrp)
@@ -399,17 +438,21 @@ return function(ctx)
 					if owned then gatherModule.ownerWorks = true end
 				end
 			end
-			if not owned and gatherModule.ownerWorks then
+			-- isnetworkowner chưa từng trả true trên executor này thì không tin kết quả false
+			if not gatherModule.ownerWorks then owned = true end
+			local rec = gatherModule.records[mob]
+			if not owned and (hrp.Position - slotPos).Magnitude > FALLBACK_DRIFT then
 				gatherModule.releaseMob(mob)
+				gatherModule.banned[mob] = os.clock() + 3
 				return
 			end
-			local rec = gatherModule.records[mob]
 			if not rec then
 				rec = { walkSpeed = hum.WalkSpeed, jumpPower = hum.JumpPower, canCollide = hrp.CanCollide,
 					origin = hrp.Position, bad = 0, since = os.clock() }
 				gatherModule.records[mob] = rec
 			end
-			if rec.lastSlot and os.clock() - rec.since > 0.6 and (hrp.Position - rec.lastSlot).Magnitude > 25 then
+			rec.owned = owned
+			if rec.lastSlot == slotPos and os.clock() - rec.since > 0.6 and (hrp.Position - slotPos).Magnitude > 25 then
 				rec.bad += 1
 			end
 			if rec.bad >= 5 or (rec.origin - slotPos).Magnitude > GATHER_RADIUS + 80 then
@@ -418,6 +461,20 @@ return function(ctx)
 				return
 			end
 			hum.WalkSpeed, hum.JumpPower, hrp.CanCollide = 0, 0, false
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			rec.lastSlot = slotPos
+
+			if not owned then
+				-- fallback có kiểm soát: chỉ chỉnh lệch nhỏ, tối đa 4 lần/giây
+				local align = hrp:FindFirstChild("OTF_GatherAlign")
+				if align then align:Destroy() end
+				if os.clock() - (rec.cfAt or 0) >= 0.25 then
+					rec.cfAt = os.clock()
+					hrp.CFrame = CFrame.new(slotPos) * hrp.CFrame.Rotation
+				end
+				state = true
+				return
+			end
 
 			local att = hrp:FindFirstChild("OTF_GatherAtt")
 			if not att then
@@ -436,9 +493,7 @@ return function(ctx)
 				align.Parent = hrp
 			end
 			align.Position = slotPos
-			if (hrp.Position - slotPos).Magnitude > 10 then hrp.CFrame = CFrame.new(slotPos) end
-			hrp.AssemblyLinearVelocity = Vector3.zero
-			rec.lastSlot = slotPos
+			if (hrp.Position - slotPos).Magnitude > 3 then hrp.CFrame = CFrame.new(slotPos) * hrp.CFrame.Rotation end
 			state = true
 		end)
 		return state
@@ -474,14 +529,19 @@ return function(ctx)
 		end
 		table.sort(candidates, function(a, b) return a.dist < b.dist end)
 
-		gatherModule.releaseMob(anchor)
 		local keep = {}
 		table.clear(gatherModule.activeList)
-		local count = math.min(#candidates, GATHER_MAX)
+		-- quái mục tiêu đứng đúng tâm, ngay dưới chân
+		if gatherModule.pullMob(anchor, centerPos) then
+			keep[anchor] = true
+			table.insert(gatherModule.activeList, anchor)
+		end
+		local count = math.min(#candidates, GATHER_MAX - 1)
+		local radius = math.max(GATHER_SPACING, count * GATHER_SPACING / (2 * math.pi))
 		for i = 1, count do
 			local m = candidates[i].mob
 			local angle = (i / count) * math.pi * 2
-			local slot = centerPos + Vector3.new(math.cos(angle) * GATHER_SPACING, 0, math.sin(angle) * GATHER_SPACING)
+			local slot = centerPos + Vector3.new(math.cos(angle) * radius, 0, math.sin(angle) * radius)
 			if gatherModule.pullMob(m, slot) then
 				keep[m] = true
 				table.insert(gatherModule.activeList, m)
@@ -490,7 +550,7 @@ return function(ctx)
 		for mob in pairs(gatherModule.records) do
 			if not keep[mob] or not alive(mob) then gatherModule.releaseMob(mob) end
 		end
-		V.gom = #gatherModule.activeList .. "/" .. count
+		V.gom = #gatherModule.activeList .. "/" .. (count + 1)
 	end
 
 	local function isKind(t, kind) return t:IsA("Tool") and table.find(WEAPON.Tips[kind], t.ToolTip) ~= nil end
@@ -545,7 +605,6 @@ return function(ctx)
 		V.cruiseY, V.lastWritten = nil, nil
 		if root then clearForces(root) end
 	end
-
 	local function onHeartbeat(dt)
 		if not activeMode then return end
 		pcall(function()
@@ -553,14 +612,20 @@ return function(ctx)
 			if not root then return end
 			if hum.Sit and activeMode ~= "Race" then hum.Sit = false end
 			lockVelocity(root)
+			gatherModule.hold()
 			if anchorCFrame then
 				local pos, goal = root.Position, anchorCFrame.Position
-				if V.lastWritten and (pos - V.lastWritten).Magnitude > 25 then V.slowUntil = os.clock() + 3 end
-				local aim = goal
-				local delta = aim - pos
-				local speed = os.clock() < (V.slowUntil or 0) and SPEED * 0.6 or SPEED
+				local now = os.clock()
+				-- bị server kéo ngược: giảm tốc, bị liên tiếp thì giảm sâu hơn
+				if V.lastWritten and (pos - V.lastWritten).Magnitude > 25 then
+					V.rubberCount = (now < (V.slowUntil or 0)) and (V.rubberCount or 0) + 1 or 1
+					V.slowUntil = now + 4
+				end
+				local speed = SPEED
+				if now < (V.slowUntil or 0) then speed = SPEED * ((V.rubberCount or 1) >= 3 and 0.35 or 0.6) end
+				local delta = goal - pos
 				local step = math.min(delta.Magnitude, speed * math.min(dt, 0.1))
-				local new = delta.Magnitude > 0.05 and pos + delta.Unit * step or aim
+				local new = delta.Magnitude > 0.05 and pos + delta.Unit * step or goal
 				root.CFrame = CFrame.new(new) * anchorCFrame.Rotation
 				V.lastWritten = new
 			else
@@ -578,15 +643,20 @@ return function(ctx)
 		end
 	end
 
+	local function inHitRange(part)
+		local _, _, root = getParts()
+		return root ~= nil and part ~= nil and part.Parent ~= nil and (part.Position - root.Position).Magnitude <= MAX_HIT_DIST
+	end
+
 	local function enqueueHits(primaryPart, others)
-		if primaryPart and primaryPart.Parent and not hitQueuedSet[primaryPart] then
+		if inHitRange(primaryPart) and not hitQueuedSet[primaryPart] then
 			hitQueuedSet[primaryPart] = true
 			table.insert(hitQueue, primaryPart)
 		end
 		for _, entry in ipairs(others or {}) do
 			local model = entry[1]
 			local part = entry[2] or (model and model:FindFirstChild("HumanoidRootPart"))
-			if part and part.Parent and not hitQueuedSet[part] and #hitQueue < (ATTACK_MAX_EXTRA + 2) then
+			if inHitRange(part) and not hitQueuedSet[part] and #hitQueue < (ATTACK_MAX_EXTRA + 1) then
 				hitQueuedSet[part] = true
 				table.insert(hitQueue, part)
 			end
@@ -594,32 +664,22 @@ return function(ctx)
 	end
 
 	function V.sendHits(part, others)
-		enqueueHits(part, others)
 		local now = os.clock()
-		if now - lastHitSentAt < math.max(0.035, adaptiveDelay * 0.8) then return end
+		if now - lastHitSentAt < math.max(0.03, adaptiveDelay * 0.8) then return end
+		if V.hitBusyAt and now - V.hitBusyAt < 0.5 then return end
+		enqueueHits(part, others)
 		if #hitQueue == 0 then return end
 
 		local net = RS:FindFirstChild("Modules") and RS.Modules:FindFirstChild("Net")
-		if not net then return end
-
 		local mainPart = table.remove(hitQueue, 1)
-		hitQueuedSet[mainPart] = nil
-		if not (mainPart and mainPart.Parent) then return end
-
 		local batch = {}
-		for i = #hitQueue, 1, -1 do
-			local p = hitQueue[i]
-			hitQueuedSet[p] = nil
-			hitQueue[i] = nil
-			if p and p.Parent and p ~= mainPart then
-				local model = p.Parent
-				if model:IsA("Model") then
-					table.insert(batch, { model, p })
-				end
-			end
+		for _, p in ipairs(hitQueue) do
 			if #batch >= ATTACK_MAX_EXTRA then break end
+			if p.Parent and p ~= mainPart and p.Parent:IsA("Model") then table.insert(batch, { p.Parent, p }) end
 		end
 		table.clear(hitQueue)
+		table.clear(hitQueuedSet)
+		if not net then return end
 
 		lastHitSentAt = now
 		pcall(function()
@@ -632,21 +692,23 @@ return function(ctx)
 				V.hitChar = player.Character
 			end
 
-			if V.hitSender then
-				local ok, err = pcall(V.hitSender, mainPart, batch)
+			local hitRemote = net:FindFirstChild("RE/RegisterHit")
+			local send = V.hitSender
+			if not send then
+				if hitRemote then hitRemote:FireServer(mainPart, batch) end
+				return
+			end
+			V.hitBusyAt = now
+			task.spawn(function()
+				local ok, err = pcall(send, mainPart, batch)
+				V.hitBusyAt = nil
 				if not ok then
 					V.hitSender = nil
-					local hitRemote = net:FindFirstChild("RE/RegisterHit")
 					if hitRemote then hitRemote:FireServer(mainPart, batch) end
 					adaptiveDelay = math.min(0.14, adaptiveDelay + 0.015)
 					V.report("SendHits", false, err)
-				else
-					adaptiveDelay = math.max(ATTACK_DELAY, adaptiveDelay - 0.005)
 				end
-			else
-				local hitRemote = net:FindFirstChild("RE/RegisterHit")
-				if hitRemote then hitRemote:FireServer(mainPart, batch) end
-			end
+			end)
 		end)
 	end
 
@@ -661,10 +723,10 @@ return function(ctx)
 		if not root then return end
 
 		local kindOverride = activeMode:find("^Mastery") and activeMode:gsub("^Mastery", "") or nil
-		local target = alive(anchorMob) and anchorMob or findMob(function() return true end, root.Position, 80)
+		local target = alive(anchorMob) and anchorMob or findMob(function() return true end, root.Position, MAX_HIT_DIST)
 		if not target then return end
 		local tRoot = target:FindFirstChild("HumanoidRootPart")
-		if not tRoot or (tRoot.Position - root.Position).Magnitude > 85 then return end
+		if not tRoot or not inHitRange(tRoot) then return end
 
 		local tool, kind
 		if kindOverride then
@@ -676,37 +738,33 @@ return function(ctx)
 		if not tool then return end
 
 		lastAttackAt = now
-		V.nextAttackAt = now + adaptiveDelay
+		V.nextAttackAt = math.max((V.nextAttackAt or now) + adaptiveDelay, now)
 		V.click(tool)
 		if kind ~= "Melee" and kind ~= "Sword" then return end
 
 		local others = {}
-		for _, m in ipairs(gatherModule.activeList) do
-			if m ~= target and alive(m) then
+		local added = { [target] = true }
+		local function add(m)
+			if #others < ATTACK_MAX_EXTRA and not added[m] and alive(m) and inHitRange(m.HumanoidRootPart) then
+				added[m] = true
 				table.insert(others, { m, m.HumanoidRootPart })
-				if #others >= ATTACK_MAX_EXTRA then break end
 			end
 		end
-		if #others < ATTACK_MAX_EXTRA then
-			local folder = workspace:FindFirstChild("Enemies")
-			if folder then
-				for _, m in ipairs(folder:GetChildren()) do
-					if m ~= target and alive(m) and (m.HumanoidRootPart.Position - root.Position).Magnitude <= 110 then
-						table.insert(others, { m, m.HumanoidRootPart })
-						if #others >= ATTACK_MAX_EXTRA then break end
-					end
-				end
-			end
-		end
+		for _, m in ipairs(gatherModule.activeList) do add(m) end
+		local folder = workspace:FindFirstChild("Enemies")
+		for _, m in ipairs(folder and folder:GetChildren() or {}) do add(m) end
 		V.sendHits(tRoot, others)
 
+		-- backoff: máu không tụt 1 giây thì giãn nhịp, tụt lại thì tăng nhịp dần
 		local hum = target:FindFirstChildOfClass("Humanoid")
 		if hum then
 			local hp = hum.Health
-			if V.hpTarget ~= target or hp < (V.hp or hp) then
+			if V.hpTarget ~= target then
 				V.hpTarget, V.hp, V.hpAt = target, hp, now
+			elseif hp < (V.hp or hp) then
+				V.hp, V.hpAt = hp, now
 				adaptiveDelay = math.max(ATTACK_DELAY, adaptiveDelay - 0.002)
-			elseif now - (V.hpAt or now) > 1.5 then
+			elseif now - (V.hpAt or now) > 1 then
 				V.hpAt = now
 				adaptiveDelay = math.min(0.16, adaptiveDelay + 0.015)
 			end
@@ -727,7 +785,7 @@ return function(ctx)
 	end
 	local function resetCombat()
 		anchorCFrame, spotPos, spotSince, anchorMob, anchorPos, extraMob, safeWaitPos = nil, nil, nil, nil, nil, nil, nil
-		V.cruiseY, V.lastWritten = nil, nil
+		V.cruiseY, V.lastWritten, V.lockCenter = nil, nil, nil
 		gatherModule.cleanup()
 	end
 	local function leaveCombat() if anchorMob or extraMob or anchorCFrame or next(gatherModule.records) then resetCombat() end end
@@ -781,6 +839,14 @@ return function(ctx)
 		if not anchorMob then
 			if extraMob then anchorMob, extraMob = extraMob, nil else anchorMob = findMob(accept, root.Position, math.huge) end
 			anchorPos = anchorMob and anchorMob.HumanoidRootPart.Position
+			-- giữ nguyên tâm gom khi đổi mục tiêu trong cùng cụm
+			if anchorPos and V.gatherEnabled then
+				if V.lockCenter and (anchorPos - V.lockCenter).Magnitude <= GATHER_RADIUS then
+					anchorPos = V.lockCenter
+				else
+					V.lockCenter = anchorPos
+				end
+			end
 		end
 		if not anchorMob then
 			gatherModule.cleanup()
@@ -810,7 +876,13 @@ return function(ctx)
 				return
 			end
 		end
-		if V.isBoss(anchorMob.Name) or (p - anchorPos).Magnitude > 30 then anchorPos = p end
+		-- chỉ bám theo vị trí quái khi không kéo được nó về tâm gom
+		local banned = gatherModule.banned and (gatherModule.banned[anchorMob] or 0) > os.clock()
+		local locked = V.gatherEnabled and not V.dry() and not banned
+		if V.isBoss(anchorMob.Name) or (not locked and (p - anchorPos).Magnitude > 30) then
+			anchorPos = p
+			V.lockCenter = V.gatherEnabled and p or nil
+		end
 		gatherModule.update(anchorPos, anchorMob, accept, questMobName)
 		local there = hover(root, CFrame.new(anchorPos + Vector3.new(0, HEIGHT, 0)))
 		setStatus(there and "HoverFarm" or "MoveMob", cleanName(anchorMob.Name))
@@ -877,6 +949,7 @@ return function(ctx)
 		for _, name in ipairs({ "Human", "Rabbit", "Shark", "Angel", "Ghoul", "Cyborg", "Draco" }) do
 			if string.find(low, string.lower(name), 1, true) then return name end
 		end
+		-- RACE.Manual dùng tên Mink/Fishman/Skypiea: giữ nguyên giá trị gốc nếu không khớp danh sách trên
 		for name in pairs(RACE.Manual) do
 			if string.find(low, string.lower(name), 1, true) then return name end
 		end
@@ -898,7 +971,7 @@ return function(ctx)
 			local rObj = data:FindFirstChild("Race")
 			if rObj then
 				if not race then race = normalizeRace(rObj.Value) end
-				if rObj:FindFirstChild("Evolved") then ver = math.max(ver, 2) end
+				if rObj:FindFirstChild("Evolved") then ver = math.max(ver, 2) end -- CHƯA XÁC MINH
 			end
 			local vObj = data:FindFirstChild("RaceVersion") or data:FindFirstChild("RaceTier")
 			if vObj and type(vObj.Value) == "number" then ver = math.max(ver, math.clamp(math.floor(vObj.Value), 1, 4)) end
@@ -955,6 +1028,7 @@ return function(ctx)
 			end
 		end
 		if not best then
+			-- Dò mở rộng trong workspace nếu NPC không nằm trong thư mục NPCs
 			for _, desc in ipairs(workspace:GetDescendants()) do
 				if (desc:IsA("Model") or desc:IsA("BasePart")) and matchName(desc.Name) and not inPlayerCharacter(desc) then
 					consider(desc)
@@ -1051,10 +1125,12 @@ return function(ctx)
 		local npc = raceUpgrade.npc
 		return npc ~= nil and npc.Parent ~= nil and (root.Position - npc:GetPivot().Position).Magnitude <= 14
 	end
+	-- trả về: true = đã tương tác, nil = đang bay / đang chờ, false = lỗi thật
 	local function interactRaceNpc(names, root, tier)
 		local npc = findRaceNpcObject(names, root.Position)
 		if not npc then return false, "không thấy NPC" end
 		raceUpgrade.npc = npc
+		-- Bay đúng phía trên NPC để ổn định và tránh lệch góc
 		local target = npc:GetPivot() * CFrame.new(0, 3.5, 0)
 		if not hover(root, target) then
 			raceUpgrade.stateEnteredAt = os.clock()
@@ -1092,7 +1168,9 @@ return function(ctx)
 			if ok and res then return true end
 		end
 
+		-- Đã ở sát NPC thì không ép nhảy RECOVERY
 		if nearRaceNpc(root) then return true end
+
 		return false, "không tương tác được NPC"
 	end
 	local function transitionRace(nextState)
@@ -1275,25 +1353,49 @@ return function(ctx)
 		end
 		local done, qDone, qNeed, qMob = false, nil, nil, nil
 		for _, obj in ipairs(qFrame:GetDescendants()) do
-			if obj:IsA("TextLabel") and obj.Text and obj.Text ~= "" then
+			if obj:IsA("TextLabel") and obj.Text and obj.Text ~= "" and shown(obj, pg) then
 				local cur, need = parseCounter(obj.Text)
 				if cur and need then
 					qDone, qNeed = cur, need
-					if cur >= need then done = true end
 				end
 				if not qMob then
 					qMob = parseQuestMobName(obj.Text)
 				end
-				local low = string.lower(obj.Text)
+				local low = viLower(obj.Text)
 				if counterDone(obj.Text)
 					or low:find("completed", 1, true)
-					or low:find("hoàn thành", 1, true)
+					or low:find("hoàn thành", 1, true) and not low:find("chưa hoàn thành", 1, true) and not low:find("để hoàn thành", 1, true)
 				then
 					done = true
 				end
 			end
 		end
 		return true, done, qDone, qNeed, qMob
+	end
+
+	-- thông báo "ĐÃ HOÀN THÀNH NHIỆM VỤ" có thể nằm ngoài khung Quest
+	local function doneNotices()
+		local found = {}
+		local pg = player:FindFirstChild("PlayerGui")
+		for _, o in ipairs(pg and pg:GetDescendants() or {}) do
+			if o:IsA("TextLabel") and not o:IsDescendantOf(gui) and hasDonePhrase(o.Text) and o.TextTransparency < 0.9 and shown(o, pg) then
+				found[o] = true
+			end
+		end
+		return found
+	end
+	-- chỉ tính thông báo xuất hiện sau khi nhận quest hiện tại
+	local function newDoneNotice()
+		if os.clock() - (V.noticeAt or 0) < 0.3 then return false end
+		V.noticeAt = os.clock()
+		local now = doneNotices()
+		local old = V.oldNotices or {}
+		local fresh = false
+		for label in pairs(now) do
+			if not old[label] then fresh = true end
+		end
+		V.oldNotices = now
+		return fresh
 	end
 
 	local function getQuest()
@@ -1314,6 +1416,7 @@ return function(ctx)
 							local taskMap = info.Task or info.task
 							if type(req) == "number" and req <= level and req > bestLevel and type(taskMap) == "table" then
 								local mobName, need = next(taskMap)
+								-- quest chỉ cần 1 mục tiêu là quest boss, engage() không đánh được
 								if mobName and need ~= 1 then
 									bestLevel = req
 									local npcPos = V.findNpc(Vector3.zero, tostring(qName))
@@ -1345,18 +1448,20 @@ return function(ctx)
 	local function syncTrackedKills(accept)
 		local folder = workspace:FindFirstChild("Enemies")
 		if not folder then return end
-		local currentAlive = {}
 		for _, m in ipairs(folder:GetChildren()) do
 			if alive(m) and accept(m) then
-				currentAlive[m] = true
 				trackedAliveSet[m] = true
 			end
 		end
 		for m in pairs(trackedAliveSet) do
-			if not currentAlive[m] then
+			-- chỉ tính chết thật, không tính quái bị lọc tên khác đi
+			if not alive(m) then
 				trackedAliveSet[m] = nil
-				if lockedQuest and not lockedQuest.HasGuiCounter then
-					lockedQuest.KillCount = math.min(lockedQuest.NeedCount or 5, (lockedQuest.KillCount or 0) + 1)
+				if lockedQuest then
+					lockedQuest.Deaths = (lockedQuest.Deaths or 0) + 1
+					if not lockedQuest.HasGuiCounter then
+						lockedQuest.KillCount = math.min(lockedQuest.NeedCount or 5, (lockedQuest.KillCount or 0) + 1)
+					end
 				end
 			end
 		end
@@ -1379,8 +1484,9 @@ return function(ctx)
 		if levelState == LEVEL_STATES.CHECK_QUEST then
 			leaveCombat()
 			currentQuest = fetched or currentQuest
+			if visible and guiDone then setStatus(levelState, "chờ GUI quest đóng") return end
 			if not currentQuest then setStatus("Idle", "chờ quest") return end
-			if visible and not guiDone then
+			if visible then
 				lockedQuest = {
 					QuestName = currentQuest.QuestName,
 					LevelQuest = currentQuest.LevelQuest,
@@ -1396,6 +1502,7 @@ return function(ctx)
 				questEverSeen = true
 				questConfirmedAt = now
 				hiddenSince = nil
+				V.oldNotices = doneNotices()
 				setLevelState(LEVEL_STATES.FIND_MONSTERS)
 			else
 				lockedQuest = nil
@@ -1407,6 +1514,8 @@ return function(ctx)
 		end
 
 		if levelState == LEVEL_STATES.ACCEPT_QUEST or levelState == LEVEL_STATES.RETURN_TO_QUEST_NPC or levelState == LEVEL_STATES.ACCEPT_NEXT_QUEST then
+			-- GUI quest còn hiện thì không được bay về NPC
+			if visible then setLevelState(LEVEL_STATES.CHECK_QUEST) return end
 			local targetQ = fetched or currentQuest or lockedQuest
 			if not targetQ then
 				leaveCombat()
@@ -1414,7 +1523,8 @@ return function(ctx)
 				return
 			end
 			currentQuest = targetQ
-			leaveCombat()
+			-- không gọi leaveCombat mỗi nhịp: nó xóa V.lastWritten, làm mất phát hiện bị kéo ngược
+			if anchorMob or extraMob or next(gatherModule.records) then resetCombat() end
 
 			if targetQ.CFrameQuest and targetQ.CFrameQuest.Position.Magnitude > 5 then
 				if not hover(root, targetQ.CFrameQuest * CFrame.new(0, 3.5, 0)) then
@@ -1429,9 +1539,11 @@ return function(ctx)
 				questAcceptSentAt = now
 				questSentAt = now
 				questSentKey = questKey(targetQ)
+				local oldNotices = doneNotices()
 				task.spawn(function()
 					local ok, res = V.invoke({ "StartQuest", targetQ.QuestName, targetQ.LevelQuest })
 					V.report("StartQuest", ok, res)
+					if token ~= modeToken then return end
 					questAcceptPending = false
 					if ok and res ~= false then
 						lockedQuest = {
@@ -1447,6 +1559,7 @@ return function(ctx)
 						}
 						questLockedKey = questKey(lockedQuest)
 						table.clear(trackedAliveSet)
+						V.oldNotices = oldNotices
 						questEverSeen = false
 						questConfirmedAt = 0
 						hiddenSince = nil
@@ -1468,9 +1581,13 @@ return function(ctx)
 
 		if not lockedQuest or not lockedQuest.MobName or lockedQuest.MobName == "" then
 			leaveCombat()
-			setLevelState(LEVEL_STATES.ACCEPT_QUEST)
+			setLevelState(visible and LEVEL_STATES.CHECK_QUEST or LEVEL_STATES.ACCEPT_QUEST)
 			return
 		end
+
+		local mobFilter = function(m) return gatherModule.isQuestMob(m, lockedQuest.MobName) end
+		syncTrackedKills(mobFilter)
+		if newDoneNotice() then lockedQuest.Completed = true end
 
 		if visible then
 			questEverSeen = true
@@ -1483,6 +1600,7 @@ return function(ctx)
 			end
 			if guiNeed then lockedQuest.NeedCount = guiNeed end
 			if guiCur ~= nil then
+				if guiCur ~= lockedQuest.KillCount then lockedQuest.Deaths = 0 end
 				lockedQuest.HasGuiCounter = true
 				lockedQuest.KillCount = guiCur
 			end
@@ -1491,12 +1609,20 @@ return function(ctx)
 			end
 		else
 			hiddenSince = hiddenSince or now
-			if lockedQuest.Completed then
-				setLevelState(LEVEL_STATES.VERIFY_QUEST_COMPLETE)
-				return
+			local hidden = now - hiddenSince
+			-- GUI tắt ngay ở lượt giết cuối: số đọc cuối + số quái chết sau đó đã đủ
+			if not lockedQuest.Completed and questEverSeen and hidden >= DONE_DEBOUNCE then
+				local total = lockedQuest.HasGuiCounter and (lockedQuest.KillCount or 0) + (lockedQuest.Deaths or 0) or (lockedQuest.KillCount or 0)
+				if total >= (lockedQuest.NeedCount or 5) then lockedQuest.Completed = true end
 			end
-			if not questEverSeen and acceptedAt > 0 and (now - acceptedAt) > QUEST_CONFIRM_TIMEOUT and (now - hiddenSince) > QUEST_CONFIRM_TIMEOUT then
-				leaveCombat()
+			if lockedQuest.Completed then
+				if levelState ~= LEVEL_STATES.VERIFY_QUEST_COMPLETE then
+					setLevelState(LEVEL_STATES.VERIFY_QUEST_COMPLETE)
+					return
+				end
+			elseif (not questEverSeen and now - acceptedAt > QUEST_CONFIRM_TIMEOUT and hidden > QUEST_CONFIRM_TIMEOUT)
+				or (questEverSeen and hidden > QUEST_LOST_TIMEOUT) then
+				V.report("Quest", false, "không xác nhận được quest, nhận lại")
 				lockedQuest = nil
 				questLockedKey = nil
 				hiddenSince = nil
@@ -1504,9 +1630,6 @@ return function(ctx)
 				return
 			end
 		end
-
-		local mobFilter = function(m) return gatherModule.isQuestMob(m, lockedQuest.MobName) end
-		syncTrackedKills(mobFilter)
 
 		if levelState == LEVEL_STATES.VERIFY_QUEST_COMPLETE then
 			leaveCombat()
@@ -1536,9 +1659,7 @@ return function(ctx)
 		end
 
 		if levelState == LEVEL_STATES.FIND_MONSTERS then
-			local m = findMob(mobFilter, root.Position, math.huge)
-			if m then
-				anchorMob, anchorPos = m, m.HumanoidRootPart.Position
+			if findMob(mobFilter, root.Position, math.huge) then
 				setLevelState(V.gatherEnabled and LEVEL_STATES.GATHER_MONSTERS or LEVEL_STATES.ATTACK_MONSTERS)
 			else
 				engage(root, mobFilter, spots, lockedQuest.MobName, true, lockedQuest.MobName)
@@ -1571,7 +1692,8 @@ return function(ctx)
 		return list
 	end
 	local function stepZone(root, zone, label)
-		engage(root, function(m) return not isBossName(m.Name) and nameIn(m.Name, zone.Names) end, zoneSpots(zone), label)
+		local spots = zoneSpots(zone)
+		engage(root, function(m) return not isBossName(m.Name) and nameIn(m.Name, zone.Names) end, spots, label)
 	end
 	function V.isSummonBoss(m) return nameIn(m.Name, SUMMON.Bosses) end
 	function V.raidIsland(from)
@@ -1636,14 +1758,14 @@ return function(ctx)
 	local function step(token)
 		if token ~= modeToken then return end
 		local char, hum, root = getParts()
-		if not char then setStatus("Idle", "chờ hồi sinh") return end
+		if not char then gatherModule.cleanup() setStatus("Idle", "chờ hồi sinh") return end
 		if hum.Sit and activeMode ~= "Race" then hum.Sit = false end
 		if activeMode == "Level" then stepLevel(root, token)
 		elseif activeMode == "Bone" then stepZone(root, ZONE.Bone, "Haunted Castle")
 		elseif activeMode == "Cake" then stepZone(root, ZONE.Cake, "Cake Island")
 		elseif activeMode == "Blackbeard" then
 			local b = findMob(function(m) return nameIn(m.Name, BLACKBEARD.Names) end, Vector3.zero, math.huge)
-			if b then engage(root, function(m) return m == b end, {}, "Blackbeard") else hover(root, highWaitGoal(root, BLACKBEARD.Spot)) setStatus("Blackbeard", "waiting") end
+			if b then engage(root, function(m) return m == b end, {}, "Blackbeard") else hover(root, highWaitGoal(root, BLACKBEARD.Spot.Position)) setStatus("Blackbeard", "waiting") end
 		elseif activeMode == "Raid" then V.stepRaid(root)
 		elseif activeMode == "Race" then stepRaceUpgrade(root)
 		elseif activeMode == "GetRace" and V.stepGetRace then
@@ -1667,8 +1789,8 @@ return function(ctx)
 				hover(root, CFrame.new(anchorPos + Vector3.new(0, HEIGHT + 8, 0)))
 				setStatus("ObsFarm", cleanName(m.Name))
 			else
-				local _, _, r = getParts()
-				if r then hover(r, highWaitGoal(r, safeWaitPos)) setStatus("HighWait", "ObsFarm") end
+				hover(root, highWaitGoal(root, safeWaitPos))
+				setStatus("HighWait", "ObsFarm")
 			end
 		elseif activeMode and activeMode:find("^Mastery") then
 			local kind = activeMode:gsub("^Mastery", "")
@@ -1702,6 +1824,7 @@ return function(ctx)
 		questCompletedKey, questHoldUntil = nil, 0
 		currentQuest, lockedQuest = nil, nil
 		questAcceptPending, questAcceptSentAt, questConfirmedAt = false, 0, 0
+		V.oldNotices, V.nextAttackAt, V.hitBusyAt = nil, nil, nil
 		table.clear(trackedAliveSet)
 		levelState = LEVEL_STATES.CHECK_QUEST
 		if mode and V.stopTele then V.stopTele() end
@@ -1742,7 +1865,7 @@ return function(ctx)
 				task.wait(0.08)
 			end
 		end)
-		task.spawn(function() while token == modeToken and gui.Parent do pcall(fastAttack) task.wait(0.025) end end)
+		task.spawn(function() while token == modeToken and gui.Parent do pcall(fastAttack) task.wait() end end)
 	end
 
 	local function modeCallback(mode)
@@ -1764,7 +1887,7 @@ return function(ctx)
 	ui.createToggle(farmPage, "GatherMobs", "GOM QUÁI", 1.5, function(on)
 		V.gatherEnabled = on
 		ui.setFeature("GOM QUÁI", on)
-		if not on then gatherModule.cleanup() end
+		if not on then gatherModule.cleanup() V.lockCenter = nil end
 	end)
 	ui.createSection(farmPage, "Bone", 2)
 	ui.createToggle(farmPage, "Bone", MODE_LABEL.Bone, 4, modeCallback("Bone"))
