@@ -21,20 +21,20 @@ return function(ctx)
 	local ARRIVE_DIST = 12
 	local ATTACK_DELAY = 0.035 -- nhịp sàn; tự giãn khi máu quái không tụt
 	local ATTACK_MAX_EXTRA = 6
-	local MAX_HIT_DIST = 70 -- giới hạn phía client, giới hạn thật của server chưa đo
+	local MAX_HIT_DIST = 85
 	local GATHER_RADIUS = 300
 	local GATHER_MAX = 12
-	local GATHER_SPACING = 4.5
+	local GATHER_SPACING = 0 -- gom 1 chụm tại tâm
 	local FALLBACK_DRIFT = 12
-	local LOCK_TOLERANCE = 2
+	local LOCK_TOLERANCE = 1.5
 	local CLAIM_TIMEOUT = 1.5
 	local DONE_DEBOUNCE = 1.2
 	local START_COOLDOWN = 3
 	local START_TIMEOUT = 8
 	local QUEST_CONFIRM_TIMEOUT = 45.0
-	local NO_QUEST_GRACE = 2.5 -- khung quest phải vắng liên tục bấy lâu mới đi nhận
+	local NO_QUEST_GRACE = 2.5
 	local KILL_CONFIRM_HIDDEN = 3
-	local QUEST_LOST_TIMEOUT = math.huge -- GUI mất mà không xác nhận xong: mặc định không quay về NPC
+	local QUEST_LOST_TIMEOUT = math.huge
 	local DONE_PHRASES = { "hoàn thành nhiệm vụ", "nhiệm vụ hoàn thành", "quest completed", "quest complete" }
 	local BLIND_TIMEOUT = 150
 	local SPOT_DWELL = 4
@@ -370,6 +370,7 @@ return function(ctx)
 		table.clear(gatherModule.records)
 		table.clear(gatherModule.activeList)
 		gatherModule.claimTarget = nil
+		gatherModule.clusterCenter = nil
 		V.gom = "-"
 	end
 	function gatherModule.claim()
@@ -383,6 +384,7 @@ return function(ctx)
 		return rec ~= nil and rec.owned == true
 	end
 	function gatherModule.hold()
+		local center = gatherModule.clusterCenter
 		for mob, rec in pairs(gatherModule.records) do
 			if not alive(mob) then
 				gatherModule.releaseMob(mob)
@@ -396,8 +398,9 @@ return function(ctx)
 					end
 					hum.WalkSpeed, hum.JumpPower, hrp.CanCollide = 0, 0, false
 					hrp.AssemblyLinearVelocity, hrp.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
-					if rec.lastSlot and (hrp.Position - rec.lastSlot).Magnitude > LOCK_TOLERANCE then
-						hrp.CFrame = CFrame.new(rec.lastSlot) * hrp.CFrame.Rotation
+					local targetPos = center or rec.lastSlot
+					if targetPos and (hrp.Position - targetPos).Magnitude > LOCK_TOLERANCE then
+						hrp.CFrame = CFrame.new(targetPos) * hrp.CFrame.Rotation
 					end
 				end)
 			end
@@ -434,16 +437,16 @@ return function(ctx)
 			if not owned then
 				local align = hrp:FindFirstChild("OTF_GatherAlign")
 				if align then align:Destroy() end
-				if os.clock() - (rec.cfAt or 0) >= 0.25 then rec.cfAt = os.clock(); hrp.CFrame = CFrame.new(slotPos) * hrp.CFrame.Rotation end
+				if os.clock() - (rec.cfAt or 0) >= 0.12 then rec.cfAt = os.clock(); hrp.CFrame = CFrame.new(slotPos) * hrp.CFrame.Rotation end
 				state = true; return
 			end
 			local att = hrp:FindFirstChild("OTF_GatherAtt") or Instance.new("Attachment")
 			att.Name, att.Parent = "OTF_GatherAtt", hrp
 			local align = hrp:FindFirstChild("OTF_GatherAlign") or Instance.new("AlignPosition")
 			align.Name, align.Mode, align.Attachment0, align.MaxForce, align.Responsiveness, align.RigidityEnabled, align.Parent =
-				"OTF_GatherAlign", Enum.PositionAlignmentMode.OneAttachment, att, 1e5, 200, true, hrp
+				"OTF_GatherAlign", Enum.PositionAlignmentMode.OneAttachment, att, 1e6, 250, true, hrp
 			align.Position = slotPos
-			if (hrp.Position - slotPos).Magnitude > 3 then hrp.CFrame = CFrame.new(slotPos) * hrp.CFrame.Rotation end
+			if (hrp.Position - slotPos).Magnitude > 1.5 then hrp.CFrame = CFrame.new(slotPos) * hrp.CFrame.Rotation end
 			state = true
 		end)
 		return state
@@ -475,7 +478,7 @@ return function(ctx)
 		end
 		if not match or not match(anchor) then gatherModule.cleanup(); return end
 		local now = os.clock()
-		if now - gatherModule.lastTick < 0.12 then return end
+		if now - gatherModule.lastTick < 0.08 then return end
 		gatherModule.lastTick = now
 		gatherModule.claim()
 		local folder = workspace:FindFirstChild("Enemies")
@@ -488,16 +491,15 @@ return function(ctx)
 			end
 		end
 		table.sort(candidates, function(a, b) return a.dist < b.dist end)
+		-- Gom 1 chụm: mọi quái đều kéo về đúng 1 điểm centerPos
+		gatherModule.clusterCenter = centerPos
 		local keep = {}
 		table.clear(gatherModule.activeList)
 		if gatherModule.pullMob(anchor, centerPos) then keep[anchor] = true; table.insert(gatherModule.activeList, anchor) end
 		local count = V.gatherEnabled and math.min(#candidates, GATHER_MAX - 1) or 0
-		local radius = math.max(GATHER_SPACING, count * GATHER_SPACING / (2 * math.pi))
 		for i = 1, count do
 			local m = candidates[i].mob
-			local angle = (i / count) * math.pi * 2
-			local slot = centerPos + Vector3.new(math.cos(angle) * radius, 0, math.sin(angle) * radius)
-			if gatherModule.pullMob(m, slot) then keep[m] = true; table.insert(gatherModule.activeList, m) end
+			if gatherModule.pullMob(m, centerPos) then keep[m] = true; table.insert(gatherModule.activeList, m) end
 		end
 		for mob in pairs(gatherModule.records) do if not keep[mob] or not alive(mob) then gatherModule.releaseMob(mob) end end
 		V.gom = #gatherModule.activeList .. "/" .. (count + 1)
@@ -514,7 +516,7 @@ return function(ctx)
 	local function equipSpecificTool(tool)
 		local char, hum = getParts()
 		if not char or not tool or not tool.Parent then return nil end
-		if tool.Parent ~= char and os.clock() - lastEquipAt >= 0.3 then lastEquipAt = os.clock(); pcall(function() hum:EquipTool(tool) end) end
+		if tool.Parent ~= char and os.clock() - lastEquipAt >= 0.25 then lastEquipAt = os.clock(); pcall(function() hum:EquipTool(tool) end) end
 		return tool
 	end
 	local function equipWeapon(force)
@@ -527,8 +529,8 @@ return function(ctx)
 			end
 		end
 		local kind = V.override or V.weapon
-		local tool = search(kind) or search("Melee")
-		if tool and tool.Parent ~= char and (force or os.clock() - lastEquipAt >= 0.3) then lastEquipAt = os.clock(); pcall(function() hum:EquipTool(tool) end) end
+		local tool = search(kind) or search("Melee") or search("Sword") or search("Fruit") or search("Gun")
+		if tool and tool.Parent ~= char and (force or os.clock() - lastEquipAt >= 0.25) then lastEquipAt = os.clock(); pcall(function() hum:EquipTool(tool) end) end
 		return tool, kind
 	end
 	local function clearForces(root) for _, c in ipairs(root:GetChildren()) do if c.Name:sub(1, 4) == "OTF_" then c:Destroy() end end end
@@ -572,8 +574,8 @@ return function(ctx)
 	end
 	function V.click(tool)
 		local now = os.clock()
-		if now - (V.lastActivateAt or 0) >= 0.12 then V.lastActivateAt = now; pcall(function() tool:Activate() end) end
-		if now - (V.lastVuAt or 0) >= 0.18 then V.lastVuAt = now; pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton1(Vector2.new()) end) end
+		if now - (V.lastActivateAt or 0) >= 0.08 then V.lastActivateAt = now; pcall(function() tool:Activate() end) end
+		if now - (V.lastVuAt or 0) >= 0.14 then V.lastVuAt = now; pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton1(Vector2.new()) end) end
 	end
 	local function inHitRange(part)
 		local _, _, root = getParts()
@@ -589,8 +591,7 @@ return function(ctx)
 	end
 	function V.sendHits(part, others)
 		local now = os.clock()
-		if now - lastHitSentAt < math.max(0.03, adaptiveDelay * 0.8) then return end
-		if V.hitBusyAt and now - V.hitBusyAt < 0.15 then return end
+		if now - lastHitSentAt < 0.03 then return end
 		enqueueHits(part, others)
 		if #hitQueue == 0 then return end
 		local net = RS:FindFirstChild("Modules") and RS.Modules:FindFirstChild("Net")
@@ -606,20 +607,16 @@ return function(ctx)
 		pcall(function()
 			local atkRemote = net:FindFirstChild("RE/RegisterAttack")
 			if atkRemote then atkRemote:FireServer(adaptiveDelay) end
+			local hitRemote = net:FindFirstChild("RE/RegisterHit")
+			if hitRemote then hitRemote:FireServer(mainPart, batch) end
 			if not V.hitSender or V.hitChar ~= player.Character then
 				local okEnv, send = pcall(function() return getrenv()._G.SendHitsToServer end)
 				V.hitSender = (okEnv and type(send) == "function") and send or nil
 				V.hitChar = player.Character
 			end
-			local hitRemote = net:FindFirstChild("RE/RegisterHit")
-			local send = V.hitSender
-			if not send then if hitRemote then hitRemote:FireServer(mainPart, batch) end; return end
-			V.hitBusyAt = now
-			task.spawn(function()
-				local ok, err = pcall(send, mainPart, batch)
-				V.hitBusyAt = nil
-				if not ok then V.hitSender = nil; if hitRemote then hitRemote:FireServer(mainPart, batch) end; adaptiveDelay = math.min(0.09, adaptiveDelay + 0.01); V.report("SendHits", false, err) end
-			end)
+			if V.hitSender then
+				pcall(V.hitSender, mainPart, batch)
+			end
 		end)
 	end
 	local function fastAttack()
@@ -641,7 +638,6 @@ return function(ctx)
 		lastAttackAt = now
 		V.nextAttackAt = math.max((V.nextAttackAt or now) + adaptiveDelay, now)
 		V.click(tool)
-		if kind ~= "Melee" and kind ~= "Sword" then return end
 		local others, added = {}, { [target] = true }
 		local function add(m)
 			if #others < ATTACK_MAX_EXTRA and not added[m] and alive(m) and inHitRange(m.HumanoidRootPart) then added[m] = true; table.insert(others, { m, m.HumanoidRootPart }) end
@@ -739,8 +735,7 @@ return function(ctx)
 		local locked = V.gatherEnabled and not V.dry() and not banned
 		if V.isBoss(anchorMob.Name) or (not locked and (p - anchorPos).Magnitude > 30) then anchorPos = p; V.lockCenter = V.gatherEnabled and p or nil end
 		gatherModule.update(anchorPos, anchorMob, accept, questMobName)
-		local aim, claim = anchorPos, gatherModule.claimTarget
-		if V.gatherEnabled and claim and alive(claim) then aim = claim.HumanoidRootPart.Position end
+		local aim = gatherModule.clusterCenter or anchorPos
 		local there = hover(root, CFrame.new(aim + Vector3.new(0, HEIGHT, 0)))
 		setStatus(there and "HoverFarm" or "MoveMob", cleanName(anchorMob.Name))
 		return anchorMob
