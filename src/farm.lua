@@ -31,7 +31,9 @@ return function(ctx)
 	local DONE_DEBOUNCE = 1.2
 	local START_COOLDOWN = 3
 	local START_TIMEOUT = 8
-	local QUEST_CONFIRM_TIMEOUT = 20.0
+	local QUEST_CONFIRM_TIMEOUT = 45.0
+	local NO_QUEST_GRACE = 2.5 -- khung quest phải vắng liên tục bấy lâu mới đi nhận
+	local KILL_CONFIRM_HIDDEN = 3
 	local QUEST_LOST_TIMEOUT = math.huge -- GUI mất mà không xác nhận xong: mặc định không quay về NPC
 	local DONE_PHRASES = { "hoàn thành nhiệm vụ", "nhiệm vụ hoàn thành", "quest completed", "quest complete" }
 	local BLIND_TIMEOUT = 150
@@ -1391,8 +1393,10 @@ return function(ctx)
 		local main = pg and pg:FindFirstChild("Main")
 		local qFrame = main and main:FindFirstChild("Quest")
 		if not (qFrame and qFrame:IsA("GuiObject") and shown(qFrame, pg)) then
+			V.report("QuestGui", true, not qFrame and "không thấy PlayerGui.Main.Quest" or "khung quest đang ẩn")
 			return false, false, nil, nil, nil
 		end
+		V.report("QuestGui", true, "khung quest đang hiện")
 		local done, qDone, qNeed, qMob = false, nil, nil, nil
 		for _, obj in ipairs(qFrame:GetDescendants()) do
 			if obj:IsA("TextLabel") and obj.Text and obj.Text ~= "" and shown(obj, pg) then
@@ -1523,7 +1527,7 @@ return function(ctx)
 		local now = os.clock()
 		local visible, guiDone, guiCur, guiNeed, guiMob = readQuestGui()
 		local fetched = getQuest()
-		if visible then V.questGuiSeen = true end
+		if visible then V.questGuiSeen, V.noQuestSince = true, nil end
 		if player.Character ~= V.questChar then V.questChar, V.respawnAt = player.Character, now end
 
 		if levelState == LEVEL_STATES.CHECK_QUEST then
@@ -1550,6 +1554,9 @@ return function(ctx)
 				V.oldNotices = doneNotices()
 				setLevelState(LEVEL_STATES.FIND_MONSTERS)
 			else
+				V.noQuestSince = V.noQuestSince or now
+				if now - V.noQuestSince < NO_QUEST_GRACE then setStatus(levelState, "đang đọc khung quest") return end
+				V.noQuestSince = nil
 				lockedQuest = nil
 				questLockedKey = nil
 				hiddenSince = nil
@@ -1632,7 +1639,7 @@ return function(ctx)
 
 		local mobFilter = function(m) return gatherModule.isQuestMob(m, lockedQuest.MobName) end
 		syncTrackedKills(mobFilter)
-		if newDoneNotice() then lockedQuest.Completed = true end
+		if newDoneNotice() then lockedQuest.Completed, V.noticeSeenAt = true, now end
 
 		if visible then
 			questEverSeen = true
@@ -1649,7 +1656,9 @@ return function(ctx)
 				lockedQuest.HasGuiCounter = true
 				lockedQuest.KillCount = guiCur
 			end
-			if guiDone or ((lockedQuest.KillCount or 0) >= (lockedQuest.NeedCount or 1) and lockedQuest.HasGuiCounter) then
+			if guiCur and guiNeed and guiCur < guiNeed then
+				lockedQuest.Completed = false
+			elseif guiDone or ((lockedQuest.KillCount or 0) >= (lockedQuest.NeedCount or 1) and lockedQuest.HasGuiCounter) then
 				lockedQuest.Completed = true
 			end
 		else
@@ -1658,7 +1667,8 @@ return function(ctx)
 			if now - (V.respawnAt or 0) < 5 then hiddenSince = now end
 			local hidden = now - hiddenSince
 			-- GUI tắt ngay ở lượt giết cuối: số đọc cuối + số quái chết sau đó đã đủ
-			if not lockedQuest.Completed and questEverSeen and hidden >= DONE_DEBOUNCE then
+			if V.noticeSeenAt and now - V.noticeSeenAt < 5 then lockedQuest.Completed = true end
+			if not lockedQuest.Completed and questEverSeen and hidden >= KILL_CONFIRM_HIDDEN then
 				local total = lockedQuest.HasGuiCounter and (lockedQuest.KillCount or 0) + (lockedQuest.Deaths or 0) or (lockedQuest.KillCount or 0)
 				if total >= (lockedQuest.NeedCount or 5) then lockedQuest.Completed = true end
 			end
@@ -1667,7 +1677,7 @@ return function(ctx)
 					setLevelState(LEVEL_STATES.VERIFY_QUEST_COMPLETE)
 					return
 				end
-			elseif (not questEverSeen and (V.questGuiSeen or (V.acceptRetries or 0) < 1) and now - acceptedAt > QUEST_CONFIRM_TIMEOUT and hidden > QUEST_CONFIRM_TIMEOUT)
+			elseif (not questEverSeen and (lockedQuest.Deaths or 0) == 0 and (V.acceptRetries or 0) < 1 and now - acceptedAt > QUEST_CONFIRM_TIMEOUT and hidden > QUEST_CONFIRM_TIMEOUT)
 				or (questEverSeen and hidden > QUEST_LOST_TIMEOUT) then
 				V.acceptRetries = (V.acceptRetries or 0) + 1
 				V.report("Return", false, string.format("%.0f: GUI không hiện/mất, nhận lại quest", now))
@@ -1875,6 +1885,7 @@ return function(ctx)
 		questAcceptPending, questAcceptSentAt, questConfirmedAt = false, 0, 0
 		V.oldNotices, V.nextAttackAt, V.hitBusyAt = nil, nil, nil
 		V.acceptRetries, V.questChar, V.respawnAt = 0, nil, nil
+		V.noQuestSince, V.noticeSeenAt = nil, nil
 		table.clear(trackedAliveSet)
 		levelState = LEVEL_STATES.CHECK_QUEST
 		if mode and V.stopTele then V.stopTele() end
