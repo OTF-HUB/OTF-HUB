@@ -307,6 +307,7 @@ return function(ctx)
 	local VI_LOWER = { "à", "á", "ã", "â", "ầ", "đ", "ệ", "ị", "ụ", "ủ" }
 	local function viLower(text)
 		local low = string.lower(text)
+		if not low:find("[\128-\255]") then return low end
 		for i, upper in ipairs(VI_UPPER) do low = low:gsub(upper, VI_LOWER[i]) end
 		return low
 	end
@@ -670,8 +671,11 @@ return function(ctx)
 	end
 
 	function V.click(tool)
-		pcall(function() tool:Activate() end)
 		local now = os.clock()
+		if now - (V.lastActivateAt or 0) >= 0.12 then
+			V.lastActivateAt = now
+			pcall(function() tool:Activate() end)
+		end
 		if now - (V.lastVuAt or 0) >= 0.18 then
 			V.lastVuAt = now
 			pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton1(Vector2.new()) end)
@@ -701,7 +705,7 @@ return function(ctx)
 	function V.sendHits(part, others)
 		local now = os.clock()
 		if now - lastHitSentAt < math.max(0.03, adaptiveDelay * 0.8) then return end
-		if V.hitBusyAt and now - V.hitBusyAt < 0.5 then return end
+		if V.hitBusyAt and now - V.hitBusyAt < 0.15 then return end
 		enqueueHits(part, others)
 		if #hitQueue == 0 then return end
 
@@ -740,7 +744,7 @@ return function(ctx)
 				if not ok then
 					V.hitSender = nil
 					if hitRemote then hitRemote:FireServer(mainPart, batch) end
-					adaptiveDelay = math.min(0.14, adaptiveDelay + 0.015)
+					adaptiveDelay = math.min(0.09, adaptiveDelay + 0.01)
 					V.report("SendHits", false, err)
 				end
 			end)
@@ -772,6 +776,7 @@ return function(ctx)
 		end
 		if not tool then return end
 
+		if now - lastAttackAt > 0.5 then V.hpTarget = nil end
 		lastAttackAt = now
 		V.nextAttackAt = math.max((V.nextAttackAt or now) + adaptiveDelay, now)
 		V.click(tool)
@@ -798,10 +803,10 @@ return function(ctx)
 				V.hpTarget, V.hp, V.hpAt = target, hp, now
 			elseif hp < (V.hp or hp) then
 				V.hp, V.hpAt = hp, now
-				adaptiveDelay = math.max(ATTACK_DELAY, adaptiveDelay - 0.002)
-			elseif now - (V.hpAt or now) > 1 then
+				adaptiveDelay = math.max(ATTACK_DELAY, adaptiveDelay - 0.01)
+			elseif now - (V.hpAt or now) > 1.2 then
 				V.hpAt = now
-				adaptiveDelay = math.min(0.16, adaptiveDelay + 0.015)
+				adaptiveDelay = math.min(0.09, adaptiveDelay + 0.01)
 			end
 		end
 	end
@@ -1415,7 +1420,7 @@ return function(ctx)
 		local found = {}
 		local pg = player:FindFirstChild("PlayerGui")
 		for _, o in ipairs(pg and pg:GetDescendants() or {}) do
-			if o:IsA("TextLabel") and not o:IsDescendantOf(gui) and hasDonePhrase(o.Text) and o.TextTransparency < 0.9 and shown(o, pg) then
+			if o:IsA("TextLabel") and o.TextTransparency < 0.9 and shown(o, pg) and not o:IsDescendantOf(gui) and hasDonePhrase(o.Text) then
 				found[o] = true
 			end
 		end
@@ -1423,7 +1428,7 @@ return function(ctx)
 	end
 	-- chỉ tính thông báo xuất hiện sau khi nhận quest hiện tại
 	local function newDoneNotice()
-		if os.clock() - (V.noticeAt or 0) < 0.3 then return false end
+		if os.clock() - (V.noticeAt or 0) < 0.8 then return false end
 		V.noticeAt = os.clock()
 		local now = doneNotices()
 		local old = V.oldNotices or {}
