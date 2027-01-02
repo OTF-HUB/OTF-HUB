@@ -103,7 +103,7 @@ return function(ctx)
 		DOCK = { [2] = CFrame.new(-390, 73, 298), [3] = CFrame.new(-290, 44, 5580) },
 		KEYS = { Melee = { "Z", "X", "C" }, Fruit = { "Z", "X", "C", "V" }, Gun = { "Z", "X" } },
 		boatParts = {}, auxToken = { RandomBone = 0, Summon = 0 }, reply = {}, same = 0,
-		dmg = { hp = setmetatable({}, { __mode = "k" }), since = nil, lastSend = 0, fails = 0 },
+		dmg = { hp = setmetatable({}, { __mode = "k" }), since = nil, lastSend = 0, fails = 0, rechecks = 0 },
 	}
 	ctx.V = V
 
@@ -186,7 +186,7 @@ return function(ctx)
 		table.clear(hitQueue)
 		table.clear(hitQueuedSet)
 		adaptiveDelay = ATTACK_DELAY
-		V.dmg.since, V.dmg.fails = nil, 0
+		V.dmg.since, V.dmg.fails, V.dmg.rechecks = nil, 0, 0
 		table.clear(V.dmg.hp)
 	end
 
@@ -481,18 +481,8 @@ return function(ctx)
 			if unowned(m) and (gatherModule.skip[m] or 0) <= now then gatherModule.claimTarget, gatherModule.claimSince = m, now; return end
 		end
 	end
-	-- Điểm tập trung: chỗ con quái có nhiều đồng loại ở gần nhất; giữ cố định đến khi hết đợt
-	function gatherModule.selectPoint(list)
-		local best, bestScore = nil, -1
-		for _, a in ipairs(list) do
-			local score = 0
-			for _, b in ipairs(list) do
-				if (a.mob.HumanoidRootPart.Position - b.mob.HumanoidRootPart.Position).Magnitude < 60 then score += 1 end
-			end
-			if score > bestScore then best, bestScore = a.mob.HumanoidRootPart.Position, score end
-		end
-		return best
-	end
+	-- Spec VI.A: tâm gom = vị trí TARGET. Bỏ selectPoint cũ (chọn điểm dày đặc rồi giữ cố định):
+	-- mỗi đợt cập nhật lấy lại vị trí sống của TARGET, TARGET chết thì engage đặt anchor mới và tâm tự dời theo.
 	function gatherModule.update(centerPos, anchor, accept, questMobName)
 		if V.dry() or not centerPos or not alive(anchor) then gatherModule.cleanup(); return end
 		local match = accept
@@ -516,37 +506,31 @@ return function(ctx)
 			V.gom = "-"
 			return
 		end
-		local all = {}
-		for _, m in ipairs(folder:GetChildren()) do
-			if alive(m) and not V.isBoss(m.Name) and not gatherModule.isBanned(m) and match(m) then table.insert(all, { mob = m }) end
-		end
-		local point = gatherModule.point
-		if point then
-			local stillThere = false
-			for _, c in ipairs(all) do
-				if (c.mob.HumanoidRootPart.Position - point).Magnitude <= GATHER_RADIUS then stillThere = true break end
-			end
-			if not stillThere then point = nil end
-		end
-		point = point or gatherModule.selectPoint(all)
+		-- tâm gom bám vị trí thật của TARGET: chưa giữ được thì engage cập nhật centerPos mỗi nhịp
+		local point = centerPos
 		gatherModule.point = point
-		if not point then gatherModule.total, gatherModule.clustered = 0, 0 return end
 		local candidates = {}
-		for _, c in ipairs(all) do
-			c.dist = (c.mob.HumanoidRootPart.Position - point).Magnitude
-			if c.dist <= GATHER_RADIUS then table.insert(candidates, c) end
+		for _, m in ipairs(folder:GetChildren()) do
+			if alive(m) and not V.isBoss(m.Name) and not gatherModule.isBanned(m) and match(m) then
+				local dist = (m.HumanoidRootPart.Position - point).Magnitude
+				if dist <= GATHER_RADIUS then table.insert(candidates, { mob = m, dist = dist }) end
+			end
 		end
 		table.sort(candidates, function(a, b) return a.dist < b.dist end)
 		local count = math.min(#candidates, GATHER_MAX)
 		local clustered = 0
 		for i = 1, count do
 			local m = candidates[i].mob
-			if gatherModule.pullMob(m, point) then -- tất cả về đúng một điểm
+			if gatherModule.pullMob(m, point) then -- mọi quái về đúng một điểm: vị trí TARGET
 				keep[m] = true
 				table.insert(gatherModule.activeList, m)
-				if (m.HumanoidRootPart.Position - point).Magnitude <= CLUSTER_RADIUS then clustered += 1 end
+				-- Spec VI.E: chỉ khoảng cách thật + sở hữu thật mới tính là "đã vào cụm", quái bóng ma không đếm
+				local owned, checkable = gatherModule.owns(m.HumanoidRootPart)
+				local inZone = (m.HumanoidRootPart.Position - point).Magnitude <= CLUSTER_RADIUS
+				if inZone and (owned or not checkable) then clustered += 1 end
 			end
 		end
+		-- quái biến mất / bị bỏ khỏi danh sách: thả ngay, không giữ mục tiêu không tồn tại
 		for mob in pairs(gatherModule.records) do if not keep[mob] or not alive(mob) then gatherModule.releaseMob(mob) end end
 		gatherModule.total, gatherModule.clustered = count, clustered
 		V.gom = clustered .. "/" .. count
@@ -673,7 +657,7 @@ return function(ctx)
 		end)
 		return ok
 	end
-	-- Không tin animation: chỉ máu server tụt mới tính là trúng
+	-- Không tin animation: chỉ máu server tụt mới tính là trúng (Spec VI.B7)
 	function V.checkDamage(models)
 		local d, now = V.dmg, os.clock()
 		local dropped = false
@@ -687,17 +671,36 @@ return function(ctx)
 		if now - d.lastSend > 1 then d.since = nil end
 		d.lastSend = now
 		if dropped then
-			d.since, d.fails, d.okAt = nil, 0, now
+			d.since, d.fails, d.rechecks, d.okAt = nil, 0, 0, now
 			adaptiveDelay = math.max(ATTACK_DELAY, adaptiveDelay - 0.02)
 			return true
 		end
 		d.since = d.since or now
-		if now - d.since >= NO_DAMAGE_TIMEOUT then V.recoverDamage() end
+		if now - d.since >= NO_DAMAGE_TIMEOUT then
+			d.since = now -- đóng cửa sổ cũ: mỗi timeout chỉ xử lý đúng một lần, không spam phục hồi
+			if (d.rechecks or 0) >= 1 then
+				V.recoverDamage() -- hết nước cục: đổi đường gửi, bỏ cụm cũ, gom lại
+			else
+				V.recheckAttack() -- bước 1: kiểm tra lại vũ khí + nới nhịp, giữ nguyên cụm đã gom
+			end
+			d.rechecks = (d.rechecks or 0) + 1
+		end
 		return false
+	end
+	-- Spec VI.B9 bước 1: máu không tụt => kiểm tra lại vũ khí, nới nhịp gửi; khoảng cách và trạng thái
+	-- TARGET đã được fastAttack xác minh lại mỗi frame nên không xử lý ở đây
+	function V.recheckAttack()
+		local d = V.dmg
+		adaptiveDelay = math.min(ATTACK_DELAY_MAX, adaptiveDelay + 0.15)
+		local _, hum = getParts()
+		if hum then pcall(function() hum:UnequipTools() end) end
+		lastEquipAt = 0 -- nhịp sau buộc equip lại từ đầu: loại vũ khí kẹt trạng thái
+		V.report("Damage", false, string.format("máu không tụt, recheck lần %d", (d.rechecks or 0) + 1))
+		setStatus("NoDamage", "kiểm tra lại vũ khí")
 	end
 	function V.recoverDamage()
 		local d = V.dmg
-		d.since, d.fails = nil, d.fails + 1
+		d.since, d.fails, d.rechecks = nil, d.fails + 1, 0
 		for mob in pairs(gatherModule.records) do gatherModule.ban(mob, 8) end -- có thể là quái "bóng ma"
 		gatherModule.cleanup()
 		V.useRemoteHit = not V.useRemoteHit -- đổi giữa hai đường gửi hit sẵn có
@@ -708,6 +711,7 @@ return function(ctx)
 		V.report("Damage", false, string.format("máu không tụt, lần %d, đường gửi: %s", d.fails, V.useRemoteHit and "RegisterHit" or "SendHitsToServer"))
 		setStatus("NoDamage", "thử lại lần " .. d.fails)
 	end
+	-- Spec VI.B: nhân vật → vũ khí → TARGET → khoảng cách → cooldown → đòn hợp lệ → kiểm máu
 	local function fastAttack()
 		if not activeMode or V.dry() then return end
 		if activeMode == "Level" and (not lockedQuest or NO_ATTACK[levelState]) then return end
@@ -719,13 +723,14 @@ return function(ctx)
 			if activeMode == "Level" then return gatherModule.isQuestMob(m, lockedQuest.MobName) end
 			return true
 		end
-		local kindOverride = activeMode:find("^Mastery") and activeMode:gsub("^Mastery", "") or nil
-		local target = alive(anchorMob) and valid(anchorMob) and inHitRange(anchorMob.HumanoidRootPart) and anchorMob
-			or findMob(valid, root.Position, MAX_HIT_DIST)
-		if not target then return end
+		-- Spec VI.D: một vòng lặp chọn TARGET (vòng di chuyển ở step). Vòng đánh chỉ đánh đúng
+		-- anchorMob đó, không tự ý chuyển mục tiêu; TARGET chết thì step đặt anchor mới ở nhịp kế tiếp
+		local target = anchorMob
+		if not (alive(target) and valid(target)) then return end
 		local tRoot = target:FindFirstChild("HumanoidRootPart")
 		if not tRoot or not inHitRange(tRoot) then return end
 		-- KHÔNG dùng "a and b or c" ở đây: nó cắt mất giá trị trả về thứ hai (kind)
+		local kindOverride = activeMode:find("^Mastery") and activeMode:gsub("^Mastery", "") or nil
 		local tool, kind
 		if kindOverride then
 			tool, kind = equipSpecificTool(findToolByKind(kindOverride)), kindOverride
@@ -739,7 +744,7 @@ return function(ctx)
 		if kind ~= "Melee" and kind ~= "Sword" then return end
 		local others, models, added = {}, { target }, { [target] = true }
 		local function add(m)
-			if #others < ATTACK_MAX_EXTRA and not added[m] and alive(m) and valid(m) and inHitRange(m.HumanoidRootPart) then
+			if #others < ATTACK_MAX_EXTRA and not added[m] and m ~= target and alive(m) and valid(m) and inHitRange(m.HumanoidRootPart) then
 				added[m] = true
 				table.insert(others, { m, m.HumanoidRootPart })
 				table.insert(models, m)
@@ -824,7 +829,7 @@ return function(ctx)
 			for _, s in ipairs(spots) do if (p - s).Magnitude < 900 then near = true break end end
 			if not near then gatherModule.releaseMob(anchorMob); anchorMob, anchorPos = nil, nil; return end
 		end
-		-- quái chưa bị giữ thì phải bám theo vị trí thật của nó
+		-- quái chưa bị giữ thì phải bám theo vị trí thật của nó => tâm gom đi theo TARGET (Spec VI.A4)
 		if V.isBoss(anchorMob.Name) or (not gatherModule.isLocked(anchorMob) and (p - anchorPos).Magnitude > 8) then anchorPos = p end
 		gatherModule.update(anchorPos, anchorMob, accept, questMobName)
 		local aim = anchorPos
