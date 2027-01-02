@@ -85,18 +85,13 @@ return function(ctx)
 		CHECK_QUEST = "CHECK_QUEST",
 		ACCEPT_QUEST = "ACCEPT_QUEST",
 		FIND_MONSTERS = "FIND_MONSTERS",
-		SELECT_GATHER_POINT = "SELECT_GATHER_POINT",
-		GATHER_ALL_MONSTERS = "GATHER_ALL_MONSTERS",
-		VERIFY_GATHER = "VERIFY_GATHER",
 		ATTACK_MONSTERS = "ATTACK_MONSTERS",
-		VERIFY_DAMAGE = "VERIFY_DAMAGE",
-		CHECK_KILL_PROGRESS = "CHECK_KILL_PROGRESS",
 		VERIFY_QUEST_COMPLETE = "VERIFY_QUEST_COMPLETE",
 		RETURN_TO_QUEST_NPC = "RETURN_TO_QUEST_NPC",
 	}
 	local NO_ATTACK = {
 		CHECK_QUEST = true, ACCEPT_QUEST = true, RETURN_TO_QUEST_NPC = true,
-		VERIFY_QUEST_COMPLETE = true, SELECT_GATHER_POINT = true, GATHER_ALL_MONSTERS = true, VERIFY_GATHER = true,
+		VERIFY_QUEST_COMPLETE = true,
 	}
 
 	local activeMode, modeToken = nil, 0
@@ -115,7 +110,7 @@ return function(ctx)
 	ctx.V = V
 
 	local noclipConn, beatConn
-	local anchorCFrame, anchorMob, anchorPos, extraMob, spotPos, safeWaitPos
+	local anchorCFrame, anchorMob, anchorPos, spotPos, safeWaitPos
 	local changed = {}
 	local currentQuest, lockedQuest, hiddenSince
 	local levelState = LEVEL_STATES.CHECK_QUEST
@@ -268,7 +263,6 @@ return function(ctx)
 		for mob in pairs(gatherModule.records) do gatherModule.releaseMob(mob) end
 		table.clear(gatherModule.records)
 		table.clear(gatherModule.activeList)
-		gatherModule.claimTarget = nil
 		gatherModule.point, gatherModule.total, gatherModule.clustered = nil, 0, 0
 		V.gom = "-"
 	end
@@ -374,18 +368,27 @@ return function(ctx)
 	end
 
 	local function isKind(t, kind) return t:IsA("Tool") and table.find(WEAPON.Tips[kind], t.ToolTip) ~= nil end
+	local function findToolByKind(kind)
+		local char, pack = player.Character, player:FindFirstChild("Backpack")
+		for _, holder in ipairs({ char, pack }) do
+			for _, t in ipairs(holder and holder:GetChildren() or {}) do if isKind(t, kind) then return t end end
+		end
+	end
+	local function equipSpecificTool(tool)
+		local char, hum = getParts()
+		if not char or not tool or not tool.Parent then return nil end
+		if tool.Parent ~= char and os.clock() - lastEquipAt >= 0.3 then
+			lastEquipAt = os.clock()
+			pcall(function() hum:EquipTool(tool) end)
+		end
+		return tool
+	end
 	local function equipWeapon(force)
 		local char, hum = getParts()
 		if not char then return nil end
-		local pack = player:FindFirstChild("Backpack")
-		local function search(kind)
-			for _, holder in ipairs({ char, pack }) do
-				for _, t in ipairs(holder and holder:GetChildren() or {}) do if isKind(t, kind) then return t end end
-			end
-		end
 		local kind = V.meleeFarmEnabled and "Melee" or (V.weapon or "Melee")
-		local tool = search(kind)
-		if not tool then tool, kind = search("Melee"), "Melee" end
+		local tool = findToolByKind(kind)
+		if not tool then tool, kind = findToolByKind("Melee"), "Melee" end
 		if tool and tool.Parent ~= char and (force or os.clock() - lastEquipAt >= 0.3) then
 			lastEquipAt = os.clock()
 			pcall(function() hum:EquipTool(tool) end)
@@ -532,7 +535,7 @@ return function(ctx)
 		return (root.Position - pos).Magnitude <= ARRIVE_DIST
 	end
 	local function resetCombat()
-		anchorCFrame, spotPos, spotSince, anchorMob, anchorPos, extraMob, safeWaitPos = nil, nil, nil, nil, nil, nil, nil
+		anchorCFrame, spotPos, spotSince, anchorMob, anchorPos, safeWaitPos = nil, nil, nil, nil, nil, nil
 		gatherModule.cleanup()
 	end
 	local function highWaitGoal(root, basePos)
@@ -659,6 +662,7 @@ return function(ctx)
 	end
 
 	local function stepLevel(root, token)
+		if not root then return end
 		ensureHaki()
 		local now = os.clock()
 		local visible, guiDone, guiCur, guiNeed, guiMob = readQuestGui()
@@ -824,18 +828,76 @@ return function(ctx)
 		end)
 	end
 
-	ctx.farm = {
-		setMode = setMode,
-		modeCallback = function(mode)
-			return function(on)
-				if on then setMode(mode) elseif activeMode == mode then setMode(nil) end
+	local function modeCallback(mode)
+		return function(on)
+			if on then setMode(mode) elseif activeMode == mode then setMode(nil) end
+		end
+	end
+
+	-- Tương thích ngược cho các module khác trong OTF-HUB loader
+	V.invoke = invokeComm
+	V.report = function(key, ok, res)
+		local text = (ok and "" or "ERR ") .. tostring(res)
+		if V.reply[key] == text then return end
+		V.reply[key] = text
+		print("[OTF][" .. tostring(key) .. "] " .. text)
+	end
+	V.has = function(name)
+		local char, pack = player.Character, player:FindFirstChild("Backpack")
+		return (char and char:FindFirstChild(name)) ~= nil or (pack and pack:FindFirstChild(name)) ~= nil
+	end
+	V.raceName = function()
+		local ok, race = pcall(function() return player.Data.Race.Value end)
+		return (ok and race ~= "") and tostring(race) or nil
+	end
+	V.findNpc = function(from, word)
+		local best, bestDist, lower = nil, math.huge, string.lower(tostring(word))
+		for _, place in ipairs({ workspace, RS }) do
+			local holder = place:FindFirstChild("NPCs")
+			for _, npc in ipairs(holder and holder:GetChildren() or {}) do
+				if npc:IsA("PVInstance") and string.find(string.lower(npc.Name), lower, 1, true) then
+					local d = (npc:GetPivot().Position - from).Magnitude
+					if d < bestDist then best, bestDist = npc:GetPivot().Position, d end
+				end
 			end
-		end,
+		end
+		return best
+	end
+	V.isBoss = isBossName
+	V.ensureHaki = ensureHaki
+	V.click = clickTool
+	V.sendHits = sendHits
+	V.checkDamage = checkDamage
+	V.stopAura = function(root) if root then clearForces(root) end end
+	V.dry = function() return false end
+
+	ctx.farm = {
+		getSea = getSea,
+		getParts = getParts,
+		cleanName = cleanName,
+		isBossName = isBossName,
+		nameIn = nameIn,
+		isTarget = isTarget,
+		findMob = findMob,
+		findSpots = findSpots,
+		hover = hover,
+		engage = engageLevelMob,
+		leaveCombat = resetCombat,
+		setStatus = setStatus,
+		equipWeapon = equipWeapon,
+		equipSpecificTool = equipSpecificTool,
+		findToolByKind = findToolByKind,
+		setMode = setMode,
+		modeCallback = modeCallback,
+		shown = shown,
+		onExternalMode = function() end,
+		setWaitHeight = function(h) if type(h) == "number" and h >= 0 then WAIT_HEIGHT = h end end,
+		getWaitSpot = function() return safeWaitPos end,
 	}
 
 	if farmPage and ui then
 		ui.createCycle(farmPage, "Farm Weapon", WEAPON.Order, 0, function(kind) V.weapon = kind end)
-		ui.createToggle(farmPage, "Level", MODE_LABEL.Level or "Auto Farm Level", 1, ctx.farm.modeCallback("Level"))
+		ui.createToggle(farmPage, "Level", MODE_LABEL.Level or "Auto Farm Level", 1, modeCallback("Level"))
 		ui.createToggle(farmPage, "MeleeFarm", "MELEE FARM", 1.2, function(on)
 			V.meleeFarmEnabled = on
 			lastEquipAt = 0
